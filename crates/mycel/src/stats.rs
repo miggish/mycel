@@ -1231,15 +1231,26 @@ mod tests {
 
     #[test]
     fn busy_keys_stay_among_many_rare_ones() {
-        let stats = Arc::new(Stats::default());
-        let busy = keyed(&stats, "/busy", None, "x");
-        for i in 0..2000 {
-            if i % 10 == 0 {
-                busy.answered(Outcome::Answered(200, None));
+        // Requests count in the minute they end in; when a minute ends
+        // during the loop, the counts are split over two reports, so run
+        // it again.
+        let (stats, minute) = loop {
+            let minute = this_minute();
+            let stats = Arc::new(Stats::default());
+            let busy = keyed(&stats, "/busy", None, "x");
+            for i in 0..2000 {
+                if i % 10 == 0 {
+                    busy.answered(Outcome::Answered(200, None));
+                }
+                keyed(&stats, &format!("/scan/{i}"), None, "x")
+                    .answered(Outcome::Answered(404, None));
             }
-            keyed(&stats, &format!("/scan/{i}"), None, "x").answered(Outcome::Answered(404, None));
-        }
-        let reports = stats.take("pop-c", this_minute() + 60);
+            if this_minute() == minute {
+                break (stats, minute);
+            }
+        };
+        let reports = stats.take("pop-c", minute + 60);
+        assert_eq!(reports.len(), 1);
         let site = &reports[0].sites[0];
         let paths = list(site, TopDim::Path);
         assert_eq!(paths.len(), TOP_REPORTED);
