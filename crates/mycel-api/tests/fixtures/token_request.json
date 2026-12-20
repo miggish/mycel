@@ -1,0 +1,9 @@
+{
+  "name": "ci",
+  "scopes": [
+    "sites:read",
+    "admin"
+  ],
+  "owner": "acme",
+  "expires_in": 3600
+}

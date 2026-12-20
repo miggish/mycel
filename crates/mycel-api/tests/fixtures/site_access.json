@@ -1,0 +1,44 @@
+{
+  "id": "6f1c2a3b-4d5e-4f60-8172-839405a6b7c8",
+  "owner": "acme",
+  "name": "web",
+  "hostnames": [
+    "web.example.com"
+  ],
+  "origin": "tunnel:app",
+  "tunnel_id": "0b5d8a3e-2f4c-4e1a-9b7d-6c3e2a1f0d9e",
+  "owner_hints": null,
+  "cache": true,
+  "cache_rules": [],
+  "https_redirect": false,
+  "fallback_origins": [
+    "tunnel:spare",
+    "https://backup.example.net"
+  ],
+  "rules": [
+    {
+      "path": "/login",
+      "methods": [
+        "POST"
+      ],
+      "action": "rate_limit",
+      "rate": {
+        "requests": 10,
+        "period": 60
+      }
+    },
+    {
+      "path": "*",
+      "ips": [
+        "203.0.113.0/24"
+      ],
+      "countries": [
+        "XX"
+      ],
+      "user_agent": "BadBot",
+      "action": "block"
+    }
+  ],
+  "created_at": 1763300000,
+  "updated_at": 1763300100
+}

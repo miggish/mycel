@@ -1,0 +1,522 @@
+---
+title: Install an edge
+description: Run your own edge, create its certificate authorities and connect origins to it with hypha.
+---
+
+This page sets up an edge of your own.
+
+<Callout type="note" title="On miggi">
+  To connect a server to the miggi edge instead, see [Connect a server](/mycel/connect-a-server).
+</Callout>
+
+## Get the binaries
+
+Mycel has three binaries: `mycel` (the edge, its API and the CLI), `hypha` (the origin agent)
+and `anasto` (the WireGuard mesh daemon, only for a
+[relay between edges](/mycel/self-hosting/remote-edges#wireguard-mesh)).
+
+Each [release](https://github.com/miggish/mycel/releases) has all three for Linux on x86_64 and
+aarch64, built statically, plus the systemd units and a `SHA256SUMS` file:
+
+| Asset | |
+| --- | --- |
+| `mycel-x86_64-linux-musl`, `mycel-aarch64-linux-musl` | The edge |
+| `hypha-x86_64-linux-musl`, `hypha-aarch64-linux-musl` | The origin agent |
+| `anasto-x86_64-linux-musl`, `anasto-aarch64-linux-musl` | The mesh daemon |
+| `mycel.service`, `anasto.service` | systemd units, the same as `dist/` in the repository |
+| `LICENSE-AGPL-3.0`, `LICENSE-MIT`, `LICENSE-APACHE` | License texts: `mycel` and `anasto` are AGPL-3.0-only, `hypha` is MIT OR Apache-2.0 |
+| `SHA256SUMS` | SHA-256 of every asset |
+
+Download the latest ones for your machine, check them and install them in `/usr/local/bin`,
+where the units expect them:
+
+```bash
+arch=$(uname -m)   # x86_64 or aarch64
+base=https://github.com/miggish/mycel/releases/latest/download
+curl -fL -O "$base/mycel-$arch-linux-musl" -O "$base/mycel.service" -O "$base/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+sudo install -m 0755 "mycel-$arch-linux-musl" /usr/local/bin/mycel
+```
+
+The same goes for `hypha` and, for the mesh, `anasto` and `anasto.service`.
+
+Or build them from the source with a recent Rust toolchain and a C compiler (`build-essential`
+on Debian):
+
+```bash
+git clone https://github.com/miggish/mycel
+cd mycel
+cargo build --release
+sudo install target/release/mycel target/release/hypha target/release/anasto /usr/local/bin/
+```
+
+The repository has the systemd units in `dist/`: `mycel.service` and `anasto.service`.
+
+## Edge
+
+### Configuration
+
+The edge's configuration is `mycel.toml`. Only `pop` and `state_dir` are required. On an
+installed edge it is `/etc/mycel/mycel.toml`, written in [Run as a service](#run-as-a-service)
+once the directory exists. `mycel check` checks the file, the store and the tunnels.
+
+mycel reads `mycel.toml` only when it starts: after a change, run `systemctl restart mycel`.
+Sites, tunnels and tokens live in the store and take effect without a restart.
+
+```toml title="/etc/mycel/mycel.toml"
+# Name of this edge. Shown in logs, on error pages and in x-mycel-pop.
+pop = "pop-a"
+
+# Store, server certificate and API socket.
+state_dir = "/var/lib/mycel"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `pop` | required | Name of this edge |
+| `role` | `all` | `all` runs everything on this machine; see [Remote edges](/mycel/self-hosting/remote-edges) for `api` and `edge` |
+| `state_dir` | required | Directory for the SQLite store, the tunnel server certificate and the API socket |
+| `http_listen` | `[::]:80` | Visitors over HTTP (also answers ACME challenges). One address or a list |
+| `https_listen` | `[::]:443` | Visitors over HTTPS. One address or a list. Redirects to HTTPS use the first port |
+| `tunnel_listen` | `[::]:443` | Agents (UDP, QUIC). One address or a list |
+| `response_timeout` | `100` | Seconds to wait for the origin's response head, then `504` |
+| `owner_hints` | `true` | Error pages show hints for the site's owner (commands such as `mycel deploy` and `mycel pages versions <site>`, config keys). Turn off on edges that serve other people's sites; a site can override it |
+| `operator` | `Mycel` | Who runs this Mycel: the name in the header of the edge's own pages (errors, "paused") and in `GET /v1/info`. 1-64 characters, no control characters. See [Branding](#branding) |
+| `help_url` | none | An absolute `http://` or `https://` URL: the "Get help" link on those pages and in `GET /v1/info` |
+| `[owners]` | unlimited | Default limits per owner (`max_sites`, `max_tunnels`); see [Owner limits](/mycel/self-hosting/api#owner-limits) |
+| `[public]` | none | Where visitors' DNS points to reach the edges (`ipv4`, `ipv6`, `target_zone`), for API clients; see [Public addresses](/mycel/self-hosting/api#public-addresses) |
+| `[store]` | SQLite | See [Store](#store) |
+| `[api]` | socket only | See [API](/mycel/self-hosting/api#where-it-listens) |
+| `[acme]` | off | See [HTTPS](/mycel/sites/https) |
+| `[http3]` | off | See [HTTP/3](#http3) |
+| `[cache]` | on, 10 GiB | See [Cache](/mycel/sites/cache#configuration) |
+| `[pages]` | 25 MiB per file | Where Pages files are kept, and their limits; see [Pages](/mycel/sites/pages#configuration) |
+| `[origins]` | private allowed | Which origin addresses are refused; see [Origins](#origins) |
+| `[access]` | default paths | GeoIP database for country rules; see [Access rules](#access-rules) |
+| `[websockets]` | 10 min, 1,000 | WebSocket limits; see [WebSockets](#websockets) |
+| `[tunnel]` | none | How agents find the edges; see [Tunnel endpoint](#tunnel-endpoint) |
+| `[sync]` | none | Where a remote edge syncs from; see [Remote edges](/mycel/self-hosting/remote-edges#configure-the-edge-node) |
+| `[mesh]`, `[relay]` | off | The WireGuard mesh and the relay between edges; see [Remote edges](/mycel/self-hosting/remote-edges#wireguard-mesh) |
+
+`mycel` does not start if `mycel.toml` has a section or key it does not know. When a release
+adds a section, upgrade the binary first, then add the section.
+
+<Callout type="tip" title="Which address for tunnels">
+  Agent connections are long-lived, and a routing change must not move them to another edge. If
+  the machine has a shared anycast address, set `tunnel_listen` to its own unicast address instead.
+  A single address only reaches agents of the same IP version, though: an edge bound to an IPv4
+  address cannot be reached from IPv6-only origins. Without anycast, keep the default `[::]:443`.
+</Callout>
+
+### The CLI on an installed edge
+
+`mycel` reads `mycel.toml` in the current directory, or the file given with `--config`. Commands
+sent to a remote API with `--api` (see [API](/mycel/self-hosting/api#use-it)) and `pages preview`
+do not read it. On an installed edge, run the CLI as the `mycel` user with the installed file,
+never as root: the files it writes then belong to the service, and the binary never runs with
+more rights than the service has.
+
+```bash
+sudo -u mycel mycel --config /etc/mycel/mycel.toml check
+runuser -u mycel -- mycel --config /etc/mycel/mycel.toml check   # the same, from a root shell
+```
+
+Commands on these pages are written as `mycel …`; on an installed edge, run them in this form.
+
+Commands that call the API without `--api` go through the API socket while the daemon runs, and
+open the store themselves while no mycel runs. `ca init`, `check` and `store migrate-down` open
+the store themselves too. With the Postgres URL in `/etc/mycel/mycel.env` (see [Store](#store)),
+the commands that open the store need that variable. Load it as root and pass it on:
+
+```bash
+set -a; . /etc/mycel/mycel.env; set +a
+sudo --preserve-env=MYCEL_STORE_URL -u mycel mycel --config /etc/mycel/mycel.toml check
+```
+
+Without it, they use `[store] url` from `mycel.toml` (without the password, if you split it as
+in [Store](#store)), or, if there is none, open a new SQLite store in `state_dir`.
+
+### Several addresses
+
+`tunnel_listen`, `http_listen` and `https_listen` take one `addr:port` or a list:
+
+```toml title="/etc/mycel/mycel.toml"
+http_listen = ["[2001:db8::1]:80", "192.0.2.1:80"]
+https_listen = ["[2001:db8::1]:443", "192.0.2.1:443"]
+tunnel_listen = ["[2001:db8::10]:443", "192.0.2.10:443"]
+```
+
+### HTTP/3
+
+HTTP/3 is off by default. It runs over UDP, on `[http3] listen`. Sites can opt out one by one
+(see [HTTP/3](/mycel/sites/https#http3)).
+
+```toml title="/etc/mycel/mycel.toml"
+[http3]
+enabled = true
+listen = ["[2001:db8::1]:443", "192.0.2.1:443"]   # default: the https_listen addresses
+max_age = 86400                                   # Alt-Svc ma=: seconds, or with a unit ("24h")
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Serve HTTP/3 |
+| `listen` | the `https_listen` addresses | One address or a list, UDP |
+| `max_age` | `86400` | Seconds (or with a unit, `"24h"`) browsers remember the `Alt-Svc` hint |
+
+`Alt-Svc` announces the port of the first `listen` address. HTTPS connections get it only on an
+address HTTP/3 also listens on with that port (the same address, `[::]`, or `0.0.0.0` for IPv4).
+
+HTTP/3 and the tunnel listener are both UDP. Their UDP bindings must not overlap: `mycel check`
+and the start of the edge fail if an HTTP/3 address and a tunnel address have the same address
+and port, or one is a wildcard (`[::]`, which also covers IPv4 on Linux, or `0.0.0.0`) and the
+other is any address of that family on the same port. With the defaults, both are `[::]:443`, so
+enabling HTTP/3 needs explicit addresses. For example, tunnels on the edge's own address and
+visitors on the address your site names point to:
+
+```toml title="/etc/mycel/mycel.toml"
+tunnel_listen = "[2001:db8::10]:443"
+https_listen = "[2001:db8::1]:443"
+
+[http3]
+enabled = true            # listen: the https_listen address, over UDP
+```
+
+Allow UDP to the HTTP/3 addresses in your firewall, next to the ports in
+[Run as a service](#run-as-a-service).
+
+### Branding
+
+```toml title="/etc/mycel/mycel.toml"
+operator = "Example CDN"
+help_url = "https://help.example.com"
+```
+
+The error pages and the "paused" page show `operator` in their header, and `help_url` adds a "Get
+help" link next to the request ID. The API node writes both values to the store at start and every
+edge gets them with its sync; an edge shows the values of its own `mycel.toml` until it has synced.
+With several API nodes on one store, give them the same values: the last one to start wins. An
+empty or longer `operator`, or a `help_url` that is not an absolute `http://` or `https://` URL,
+refuses the config at load.
+
+### Store
+
+Sites, tunnels, tokens, certificates and the certificate authorities live in the store.
+By default that is `mycel.db` (SQLite) in the state directory. For Postgres:
+
+```toml
+[store]
+url = "postgres://mycel@db.internal/mycel"
+```
+
+`MYCEL_STORE_URL` overrides `[store] url`, so the password can stay out of `mycel.toml`: put
+`MYCEL_STORE_URL=postgres://…` in `/etc/mycel/mycel.env` (mode `0600`), which the unit loads.
+For CLI runs, see [The CLI on an installed edge](#the-cli-on-an-installed-edge). The edge
+creates its tables on start, and migrates them when a new binary starts.
+
+Several API nodes can share one Postgres store. Upgrade them together, and copy the store before
+an upgrade: see [Upgrade](#upgrade).
+
+### Certificate authorities
+
+Tunnels need two CAs: the **edge CA** signs the edges' certificates, and the **tunnel CA**
+signs the agents' client certificates. `mycel ca init` creates both once, together with this
+edge's server certificate; [Run as a service](#run-as-a-service) runs it after the `mycel` user
+and the directories exist. Running it again with `--server-name` on a node that has a server
+certificate fails: remove `edge.pem` to start over.
+
+`--server-name` is the DNS name agents use to reach the edge. It goes into the server
+certificate, and agents check it when they connect. Repeat the flag for more
+names; the first one is written to `server-name` in the state directory. On a node that
+serves no agents (`role = "api"`), leave `--server-name` out: then only the CAs are created.
+
+The CAs are stored in the store. The state directory gets:
+
+| File | |
+| --- | --- |
+| `mycel.db` | The store (SQLite), unless `[store] url` is set |
+| `mycel.db.lock` | Held by a running mycel, so `mycel store migrate-down` leaves the store alone. It sits next to the SQLite database, wherever `[store] url` puts it; Postgres has none |
+| `api.sock` | Local API socket (admin) |
+| `edge.pem`, `edge.key` | Server certificate of the tunnel listener |
+| `server-name` | The name in `edge.pem` |
+| `edge-ca.pem` | The edge CA certificate; agents pin it (a tunnel token carries its fingerprint) |
+
+Without `mycel ca init` the edge still runs, but tunnels are off and tunnel sites show
+`Origin not connected`.
+
+### Access rules
+
+A site's [access rules](/mycel/sites/access-rules) can match countries. For that, each edge
+needs a GeoIP database in MaxMind DB format with `country.iso_code`, for example DB-IP's IP to
+Country Lite, at `<state_dir>/geoip/country.mmdb`. Mycel does not download it: place it
+yourself, by writing next to it and renaming over it. The edge loads it at start and checks for
+a new file every minute. Without it a country never matches, which the edge logs once at start.
+`mycel check` warns when sites have country rules and the file is missing. A remote edge that has
+not synced yet does not know its sites, so there it warns whenever the file is missing.
+
+```toml title="/etc/mycel/mycel.toml"
+[access]
+# geoip = "/var/lib/mycel/geoip/country.mmdb"   # default: geoip/country.mmdb in state_dir
+# limiter_max_keys = 100000                     # (client, rate rule) pairs kept per edge
+```
+
+`limiter_max_keys` bounds the rate limit counts an edge keeps; see
+[Rate limits](/mycel/sites/access-rules#rate-limits).
+
+If you use DB-IP's database, its license (CC BY 4.0) requires the attribution
+[IP Geolocation by DB-IP](https://db-ip.com).
+
+### WebSockets
+
+```toml title="/etc/mycel/mycel.toml"
+[websockets]
+idle_timeout = "10m"   # closed after this long without bytes either way
+max_per_site = 1000    # upgraded connections per site on this edge; more get a 503
+```
+
+See [WebSockets](/mycel/sites/sites-and-tunnels#websockets).
+
+### Origins
+
+A site's origin can be `http://` or `https://` (see
+[Sites and tunnels](/mycel/sites/sites-and-tunnels#origins)). `[origins]` decides which
+addresses the edge may connect to:
+
+```toml title="/etc/mycel/mycel.toml"
+[origins]
+# false: refuse origins (http and https) at non-global addresses: loopback,
+# RFC 1918, CGNAT 100.64/10, link-local, ULA, unspecified, multicast,
+# documentation, benchmarking, reserved, and IPv4-mapped forms of these.
+allow_private = true
+# CIDRs refused always, e.g. internal ranges that are global unicast or the
+# edges' own addresses (an origin pointing back at an edge loops).
+deny = []
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `allow_private` | `true` | `false` refuses origins at non-global addresses |
+| `deny` | `[]` | CIDRs that are always refused |
+
+The default lets a single-box setup proxy to services on localhost or the LAN. Set
+`allow_private = false` on edges that serve other people's sites, and put the edges' own
+addresses in `deny`.
+
+The check runs after DNS resolution, when the edge connects, so a host name that changes its
+answer later (DNS rebinding) is covered. It runs again on the connected address. If a name
+resolves to both allowed and refused addresses, only the allowed ones are used. If none is
+allowed, visitors see a `502` `Origin address not allowed`. Tunnels are not affected. The API
+does not check origin addresses: it stores any origin, and the edge refuses the address when it
+would connect.
+
+For `https://` origins, the certificate check can be changed per site: see
+[Origin TLS](/mycel/self-hosting/api#origin-tls).
+
+### Run as a service
+
+`mycel.service` (a release asset, and `dist/mycel.service` in the repository) is a hardened
+systemd unit. It expects the binary at `/usr/local/bin/mycel`, a `mycel` user and
+`state_dir = "/var/lib/mycel"`. As root, create the user and the directories:
+
+```bash
+useradd --system --home /var/lib/mycel --shell /usr/sbin/nologin mycel
+install -d -o mycel -g mycel -m 0750 /etc/mycel /var/lib/mycel
+```
+
+Write `/etc/mycel/mycel.toml` (see [Configuration](#configuration)), owned by `mycel` with mode
+`0640`, and `/etc/mycel/mycel.env` if the store is Postgres. Then create the
+[certificate authorities](#certificate-authorities) and start the unit:
+
+```bash
+chown mycel:mycel /etc/mycel/mycel.toml && chmod 0640 /etc/mycel/mycel.toml
+sudo -u mycel mycel --config /etc/mycel/mycel.toml ca init --server-name edge.example.com
+
+install -m 0644 mycel.service /etc/systemd/system/   # or dist/mycel.service
+systemctl daemon-reload
+systemctl enable --now mycel
+```
+
+With Postgres, load `mycel.env` for `ca init` as shown in
+[The CLI on an installed edge](#the-cli-on-an-installed-edge). Run `systemctl daemon-reload`
+again whenever you install a new copy of the unit.
+
+The unit binds ports 80 and 443 with `CAP_NET_BIND_SERVICE` and reads `/etc/mycel/mycel.env`. It
+runs `mycel --config /etc/mycel/mycel.toml --log-format json`. The comments at the top of the unit
+list the same setup steps.
+
+Open TCP 80 and 443 in your firewall for visitors, and UDP on the `tunnel_listen` port (443 by
+default) for agents. With [HTTP/3](#http3), also UDP to its addresses.
+
+Manage sites, tunnels and tokens with `sudo -u mycel mycel --config /etc/mycel/mycel.toml …`,
+for example `site create`. The CLI talks to the daemon's API socket, and the edge picks the
+change up without a restart.
+
+### Tunnel endpoint
+
+Agents enroll with a tunnel token (`hypha1_…`) that holds the address they dial first. Set it,
+and where agents reach each edge, in `[tunnel]`:
+
+```toml title="/etc/mycel/mycel.toml"
+[tunnel]
+public_endpoint = "tunnel.example.com:443"
+# advertise = "pop-a.tunnel.example.com:443"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `public_endpoint` | the first edge listener the store knows | `host:port` agents dial first, put into the tokens this node hands out. Only on a node with the API (`role` `all` or `api`) |
+| `advertise` | `tunnel_listen`, unless that is `[::]` or `0.0.0.0`; with several addresses, the first one that is not a wildcard | `host:port` where agents reach this edge's tunnel listener. Agents learn it from any edge. Not on `role = "api"` |
+
+An edge on the default `[::]:443` needs `advertise`. For a single edge, set it to the name you
+gave `mycel ca init --server-name`:
+
+```toml title="/etc/mycel/mycel.toml"
+[tunnel]
+advertise = "edge.example.com:443"
+```
+
+Then run `systemctl restart mycel`.
+
+With neither key set and no edge address known, there is no tunnel token: `mycel tunnel
+create` then prints the enrollment token with the
+[flags for `hypha enroll`](/mycel/hypha#with-flags) instead.
+
+<Callout type="tip" title="Names with A and AAAA">
+  Use names with both A and AAAA records for `public_endpoint` and `advertise`. hypha tries
+  every address a name resolves to, so agents on IPv4-only and on IPv6-only machines both get
+  through.
+</Callout>
+
+## Origin with hypha
+
+### Create a tunnel
+
+On the edge, create a tunnel. `--hostname` also creates a site of the same name with the
+tunnel as its origin:
+
+```bash
+sudo -u mycel mycel --config /etc/mycel/mycel.toml tunnel create app --hostname app.example.com
+```
+
+With a [tunnel endpoint](#tunnel-endpoint), the output ends with the command for the origin:
+
+```text
+On the origin:
+  hypha enroll hypha1_…
+```
+
+Without one, it prints `hypha enroll` with `--edge`, `--server-name`, `--edge-ca` and `--token`
+instead. An agent enrolled that way finds the edges through its `--edge` address. To have it dial
+a name with every edge's address instead, add `endpoint = "edge.example.com:443"` to its
+`hypha.toml`, or list the edges as [`[[edge]]`](/mycel/hypha#fixed-edges) entries.
+
+The token works once, for 24 hours. `mycel tunnel token app` makes a new one, for another
+agent or a lost token.
+
+### Connect the origin
+
+On the origin, [install hypha](/mycel/hypha#install), [enroll](/mycel/hypha#enroll) with the
+command `mycel tunnel create` printed, write [`hypha.toml`](/mycel/hypha#configuration) and
+[run hypha as a service](/mycel/hypha#run-as-a-service). A minimal `hypha.toml`:
+
+```toml title="/etc/hypha/hypha.toml"
+credentials_dir = "/var/lib/hypha"
+
+[[ingress]]
+service = "http://127.0.0.1:3000"
+```
+
+hypha finds all edges through the endpoint in its token. Every option, fixed `[[edge]]`
+entries and ingress rules: [hypha](/mycel/hypha).
+
+hypha only dials out, so the origin needs no open port. A stateful firewall lets the replies in
+on its own. A stateless one must allow incoming UDP from source port 443, where the edges'
+QUIC replies come from.
+
+## Upgrade
+
+A new binary migrates the store when it starts. The store keeps the applied migrations in
+`mycel_migrations`, and a binary that does not know an applied one refuses to start. API nodes
+that share one Postgres store go together: the first new one to start migrates the store, and
+an older one may not read it any more (a migration may rename a table). Stop the older ones, or
+upgrade them all at once. With [remote edges](/mycel/self-hosting/remote-edges#upgrading), the
+order of API node and edges depends on what the release adds.
+
+Copy the store before an upgrade: `mycel.db` in the state directory with mycel stopped, or
+`pg_dump` of the Postgres database. Going back to an older binary means restoring that copy, and
+the changes made since are lost.
+
+### Going back with migrate-down
+
+`mycel store migrate-down` reverts the newest migrations and keeps the changes made since. Stop
+every mycel that uses the store (API nodes and `role = "all"` nodes), then run the newer binary
+on one of them. With Postgres, load `mycel.env` first, as in
+[The CLI on an installed edge](#the-cli-on-an-installed-edge):
+
+```bash
+sudo -u mycel mycel --config /etc/mycel/mycel.toml store migrate-down --to 25          # lists
+sudo -u mycel mycel --config /etc/mycel/mycel.toml store migrate-down --to 25 --apply  # reverts
+```
+
+`--to` names the newest migration the older binary knows, by number or by name
+(`m0025_fallbacks_access_rules`). Then start the older binary. A newer one migrates the store up
+again whenever it opens it: at start, and for `mycel check` or a command while no mycel answers
+on the local socket.
+
+The command reverts only migrations with a verified down migration, in one transaction. The
+oldest it reaches is `m0025_fallbacks_access_rules`, by reverting `m0026_owners_events`; for
+anything older, restore the copy. Reverting `m0026_owners_events` drops the owner limits and the
+events feed, and frozen owners become active; paused owners stay paused. Once the store is
+migrated up again, every events cursor from before has expired (`410`): followers get a cursor
+with `after=head`, read the state again and go on from that cursor.
+
+A store in use is not reverted. A running mycel holds its store: SQLite with a shared `flock` on
+`<db file>.lock` next to the database (`mycel.db.lock` in the state directory), Postgres with a
+shared advisory lock on a connection of its own. `--apply` takes that lock exclusively and
+refuses while a mycel holds it or the local API socket answers; while it runs, a mycel does not
+start. The lock file only needs to be readable, so one created by `root` (`sudo mycel check`)
+does not keep the service's user out.
+
+A Postgres connection that breaks is taken again (checked every 30 seconds). If the store was
+migrated down meanwhile, that mycel refuses writes and stops with exit status 3. A restart would
+migrate the store up again, so `dist/mycel.service` has `RestartPreventExitStatus=3`. Install
+the unit again after an upgrade and run `systemctl daemon-reload`.
+
+## Try it on one machine
+
+Everything on loopback, with a Python server as the origin. The commands run in one directory,
+so `mycel` finds `mycel.toml` there without `--config`:
+
+```bash
+cat > mycel.toml <<'EOF'
+pop = "local"
+state_dir = "./edge-state"
+tunnel_listen = "127.0.0.1:4443"
+http_listen = "127.0.0.1:8080"
+https_listen = "127.0.0.1:8443"
+# owner_hints = false                    # error pages without hints for the site's owner
+# operator = "Example CDN"               # name in the error pages' header
+# help_url = "https://help.example.com"  # "Get help" link on them
+EOF
+mycel ca init --server-name edge.local           # only needed for tunnels
+mycel                                            # run the edge and the API
+
+# second terminal
+mycel tunnel create site --hostname site.local   # prints `hypha enroll hypha1_…`
+mycel check                                      # config, store, tunnels
+python3 -m http.server 8000 --bind 127.0.0.1 &
+hypha enroll hypha1_… --credentials-dir ./hypha-creds
+cat > hypha.toml <<'EOF'
+credentials_dir = "./hypha-creds"
+
+[[ingress]]
+service = "http://127.0.0.1:8000"
+EOF
+hypha
+
+# third terminal
+curl -H 'Host: site.local' http://127.0.0.1:8080/
+```
+
+`tunnel_listen` is a loopback address here, so the edge advertises it and the token carries it
+as the endpoint.

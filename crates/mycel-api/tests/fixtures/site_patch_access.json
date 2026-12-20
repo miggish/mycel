@@ -1,0 +1,16 @@
+{
+  "fallback_origins": [],
+  "rules": [
+    {
+      "path": "/admin/*",
+      "ips": [
+        "2001:db8::/32"
+      ],
+      "action": "allow"
+    },
+    {
+      "path": "/admin/*",
+      "action": "block"
+    }
+  ]
+}

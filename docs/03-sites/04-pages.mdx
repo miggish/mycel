@@ -1,0 +1,436 @@
+---
+title: Pages
+description: Upload a static build once and every edge serves it itself, with versions, rollback and routes to your origin.
+---
+
+Pages serves a site's static files from the edges themselves, with no origin. You upload a build
+(the output of Next.js, Vite, Astro, Hugo, ...) and every edge keeps a copy of it. Paths you
+choose can still go to the site's [origin](/mycel/sites/sites-and-tunnels#origins), for example
+an API under `/api/*`.
+
+## Sites without an origin
+
+A site does not need an origin to use Pages. Create it without one
+(`mycel site create docs --hostname docs.example.com`; in the API, `origin` absent or `null`)
+and deploy to it:
+
+- Until a version is active, and again after `deactivate`, the site answers **404 Nothing
+  deployed yet**.
+- An edge that does not have the active version's files yet keeps serving the version before
+  it. With no earlier version it answers **503 Deploying** with `Retry-After: 5`.
+- Routes to the origin are refused. Add an origin first (`mycel site update docs --origin ...`).
+- `mycel site update docs --no-origin` (in the API: `"origin": null`) removes an origin again,
+  once no route sends paths there. Fallback origins must go in the same change
+  (`--no-fallback-origins`).
+
+## Deploy
+
+A project names its site and its build directory in `mycel.jsonc` (or `mycel.json`) next to the
+code. Comments and trailing commas are allowed.
+
+```jsonc title="mycel.jsonc"
+{
+  "site": "web",
+  "assets": {
+    "directory": "./out",
+    // what a path without a file answers (see below)
+    "not_found_handling": "404-page"
+  }
+}
+```
+
+```bash
+# Build, then upload
+npm run build
+mycel deploy
+
+# Another directory with mycel.jsonc, or override its keys
+mycel deploy ./web
+mycel deploy --site web --dir ./dist
+```
+
+The deploy hashes every file and uploads only those the API does not have yet, so a deploy that
+changes one page uploads one file. Then it commits the files as a new version and makes it the
+served one. Each edge switches once it has every file of the version, usually within seconds,
+and all paths switch at once. A deploy that changes nothing keeps the served version and makes
+no new one. `mycel pages deploy` is the same command. With `--json`, it prints the Pages
+version, also when nothing changed, or the site when the deploy has no upload (no `assets` and
+no `--dir`, or `--no-upload`).
+
+The directory is relative to `mycel.jsonc`, `--dir` to the current directory. Files and folders
+starting with `.` are left out, except `.well-known`.
+
+A `zone` key in the file is accepted and has no meaning: `mycel deploy` and `mycel pages preview`
+warn and carry on.
+
+### Preview
+
+`mycel pages preview` serves the build on your machine the way an edge resolves it: the same
+files, [page URLs](#page-urls), 404 page, content types and Markdown negotiation. For every
+request it prints which file answered and why. The directory is read per request, so rebuild and
+reload. The site's redirects, rewrites, header rules and routes apply only on an edge.
+
+```bash
+mycel pages preview                 # http://127.0.0.1:8788
+mycel pages preview ./web --dir ./dist --port 3000
+```
+
+## Site settings in mycel.jsonc
+
+With `hostnames`, the file describes the whole site: every site setting except its name may be a
+top-level key next to `site`, `assets` and `routes`. They are written in snake_case and have the
+same shapes as in the API: `hostnames`, `origin`, `origin_tls`, `owner_hints`, `cache`,
+`fallback_origins`, `cache_rules`, `https_redirect`, `canonical_hostname`, `header_rules`,
+`rules`, `redirects`, `rewrites`, `http3` and `hsts`. `tests` checks them on every deploy
+([below](#checks-and-tests)).
+
+```jsonc title="mycel.jsonc"
+{
+  "site": "web",
+  "hostnames": ["web.example.com", "www.web.example.com"],
+  "origin": "tunnel:web",
+  "canonical_hostname": "web.example.com",
+  "https_redirect": true,
+  "cache_rules": [{ "path": "/_next/static/*", "action": { "ttl": 31536000 } }],
+  "assets": { "directory": "out", "not_found_handling": "single-page-application" },
+  "routes": [{ "path": "/api/*", "target": "origin" }]
+}
+```
+
+- A site setting left out is reset to its default on every deploy, so removing `cache_rules`
+  from the file clears the rules. `routes` left out are kept ([Routes](#routes)).
+- Site keys without `hostnames` are refused. A file without `hostnames` leaves the site's
+  settings alone: they stay editable with the CLI and the API.
+- `assets` is optional. Without it the deploy applies the settings and routes and uploads
+  nothing. An active Pages version stays active; `mycel pages deactivate` stops serving it.
+
+`mycel deploy` applies the settings and routes first and creates the site when it is missing, then
+uploads the build. `--no-upload` stops after the settings and routes:
+
+```bash
+mycel deploy               # settings, routes, then the files
+mycel deploy --no-upload   # settings and routes only
+```
+
+In the API, this is `PUT /v1/owners/{owner}/sites/{site}/project`; see
+[Project files](/mycel/self-hosting/api#project-files).
+
+### Managed sites
+
+A site set from a file with `hostnames` is managed by that file. `mycel site show` says when and
+by whom the file was last applied. Any other change of the settings or routes
+(`mycel site update`, the route and rule commands, `PUT` and `PATCH` in the API) is refused:
+
+```text
+site web is managed by mycel.jsonc: change the file and deploy, or unlink it
+```
+
+Purging the cache, renewing a certificate, rolling back, activating and deactivating Pages
+versions, the stats and deleting the site still work.
+
+To hand the site back, unlink it: `mycel site unlink web`, or
+`DELETE /v1/owners/{owner}/sites/{site}/managed` in the API. The settings stay as they are. The
+next deploy of a file with `hostnames` manages the site again.
+
+<Callout type="note" title="On miggi">
+  The dashboard shows **Managed by mycel.jsonc (last deploy ... by ...)** and shows the site's
+  settings, cache rules and header rules read-only. Checking the DNS records still works. To
+  unlink, use **Unlink** in the dashboard, `miggi sites unlink web` or
+  `DELETE /v1/sites/{site}/managed`.
+</Callout>
+
+## Versions and rollback
+
+```bash
+mycel pages versions web               # newest first
+mycel pages activate web <version-id>  # serve an older version again
+mycel pages deactivate web             # stop serving files: the origin answers again (without one: 404)
+```
+
+`deactivate` keeps the versions, so `activate` brings any of them back. A site keeps 20 inactive
+versions besides the active one (`keep_versions` in [`[pages]`](#configuration)). Older ones go at
+the next deploy and in the hourly clean-up.
+
+Edges keep serving the last version they have when the API cannot be reached.
+
+## Not found
+
+`assets.not_found_handling` decides what a path without a file answers:
+
+| Value | Answer |
+| --- | --- |
+| `404-page` (default) | The nearest `404.html` up the path, with status `404`; a plain `404` without one |
+| `single-page-application` | `/index.html` with status `200`, for apps that route in the browser |
+| `none` | A plain `404` |
+
+## Page URLs
+
+`assets.html_handling` decides which URL of an HTML file is the canonical one. The other forms
+answer `308` (permanent) with a redirect there. The values and their meaning are the same as
+Cloudflare's.
+
+| Value | `about.html` at | `docs/index.html` at |
+| --- | --- | --- |
+| `auto-trailing-slash` (default) | `/about` | `/docs/` |
+| `force-trailing-slash` | `/about/` | `/docs/` |
+| `drop-trailing-slash` | `/about` | `/docs` |
+| `none` | `/about.html` only, no redirects | `/docs/index.html` only, no redirects |
+
+## Markdown for agents
+
+Docs sites often write every page twice: `/docs/x` as `docs/x.html` and `/docs/x.md` as Markdown
+for coding agents. With `assets.markdown_negotiation` set to `true` (default `false`) the edge
+also answers `/docs/x` with the `.md` file when the request prefers Markdown, without an origin:
+
+```jsonc title="mycel.jsonc"
+{
+  "site": "docs",
+  "assets": { "directory": "out", "markdown_negotiation": true },
+}
+```
+
+```sh
+curl -H 'Accept: text/markdown' https://docs.example.com/docs/x
+```
+
+- Only a `200` answer for an `.html` file negotiates. The `.md` sibling is that file with `.html`
+  swapped for `.md`: `/docs/x` gives `docs/x.md`, `/` gives `index.md`, `/docs/` gives
+  `docs/index.md`. A page without a `.md` file is answered with its HTML. Redirects from
+  `html_handling`, the 404 page and every other file are never negotiated; `/docs/x.md` is a
+  plain file.
+- Markdown has to be named. It wins when `Accept` lists `text/markdown` with a q above 0 and at
+  least the q of `text/html`, as given by the most specific range that matches it (`text/html`,
+  `text/*`, `*/*`). `*/*`, `text/*`, a browser's `Accept` and no `Accept` at all give HTML.
+  `text/markdown, text/html;q=0.9` is Markdown; `text/html, text/markdown;q=0.1` and
+  `text/markdown;q=0` are HTML.
+- The `.md` file is served like any file: its own `Content-Type` (`text/markdown; charset=utf-8`),
+  ETag (`If-None-Match` answers `304` per variant), compression and `HEAD`.
+- Both variants of a page that has a `.md` sibling carry `Vary: Accept` (and `Accept-Encoding`
+  where compressed copies exist), so caches in front keep them apart.
+
+Without the option nothing is negotiated. `mycel pages preview` negotiates the same way.
+
+## Routes
+
+Routes send paths to the site's origin instead of its files. They are checked in order and the
+first match wins. Paths no route matches are served from the files.
+
+| Target | Serves |
+| --- | --- |
+| `origin` | The site's origin. Never cached, every method |
+| `assets` | The site's files. Use it before a broader `origin` route |
+
+`*` matches anything, including `/`: `/api/*`, `*.php`. The query is not part of the path.
+
+Keep the routes in `mycel.jsonc`, so they change with the code that needs them:
+
+```jsonc title="mycel.jsonc"
+{
+  "site": "app",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [{ "path": "/api/*", "target": "origin" }]
+}
+```
+
+With a `routes` key, the deploy replaces the site's routes with the file's (`[]` removes them).
+The routes are set before the upload starts, together with the
+[site's settings](#site-settings-in-myceljsonc) when the file has `hostnames`. Without the key,
+the site keeps its routes. You can also change them with the CLI, or with
+`PUT /v1/owners/{owner}/sites/{site}/routes`:
+
+```bash
+mycel site route add app '/api/*' origin
+mycel site route add app '/api/docs/*' assets --position 1
+mycel site route list app
+mycel site route remove app 2
+```
+
+## Redirects and rewrites
+
+`redirects` answer a path with a redirect. `rewrites` serve another path of the same site
+instead, and the visitor's URL stays. Both are lists of rules, checked in order, the first match
+wins. They are site settings: in a file only one with `hostnames` may have them, and a deploy
+without the keys removes the site's rules. In the API they are the site's `redirects` and
+`rewrites`; a `PATCH` replaces each list it names. The CLI has no commands for them.
+
+```jsonc title="mycel.jsonc"
+{
+  "redirects": [
+    { "source": "/blog/*", "destination": "/posts/:splat", "permanent": true },
+    {
+      "source": "^/docs/(?<version>v[0-9]+)/(.*)$",
+      "destination": "/docs/$2?v=${version}",
+      "permanent": false
+    },
+    {
+      "source": "/chat",
+      "destination": "https://chat.example.com/",
+      "permanent": false,
+      "status": 302
+    }
+  ],
+  "rewrites": [
+    { "source": "/app/*", "destination": "/app/index.html" },
+    { "source": "^/api/v1/(.*)$", "destination": "/v1/$1" }
+  ],
+  "tests": [
+    { "path": "/blog/hello?x=1", "redirect": "/posts/hello?x=1" },
+    { "path": "/app/settings", "rewrite": "/app/index.html" },
+    { "path": "/keep" }
+  ]
+}
+```
+
+- **Source.** A `source` starting with `^` is a regular expression (Rust `regex` syntax: linear
+  time, no look-around or backreferences). It is anchored at the start by the `^`; end it with
+  `$` to match the whole path. A source counts only when its match starts at the beginning of
+  the path (`^/a|/b` does not match `/x/b`). A compiled source may be up to 256 KiB, and all
+  regex sources of a site together 4 MiB (`*` patterns do not count). Plain or ASCII-class
+  regexes take a few KB; Unicode classes such as `\w`, `\d` and `\p{L}` can take 50-400 KB
+  each, so prefer `[a-z0-9_]` or `(?-u:\w)`. Captures go into the destination as `$1`, `$2`,
+  ... or `${name}` for `(?<name>...)`; `$$` is a literal `$`. Any other source is a `*` pattern
+  as in routes (at most 8 stars, starts with `/` or `*`), and `:splat` in the destination is
+  what the star matched, when the source has exactly one. Every placeholder in a destination
+  must exist in its source, at most 16 per destination. In an absolute URL a placeholder is
+  allowed only after the host (`https://new.example.com/:splat`, not
+  `https://new.example.com:splat`).
+- **Path and query.** The rules match the percent-decoded path without the query. The visitor's
+  query is added to the destination, unless the destination has its own `?query`. Captured text
+  is percent-encoded in the destination, and so are raw non-ASCII bytes of the visitor's query.
+  A destination that would grow past 8 KiB once filled does not match for that request: the
+  next rule is tried. Destinations must not contain `.` or `..` path segments; non-ASCII text
+  in a destination path is percent-encoded, and an absolute URL needs an ASCII host (punycode,
+  `xn--...`).
+- **Destination.** A redirect goes to a path on the site or to an absolute `http://` or
+  `https://` URL, another host included. A rewrite goes to a path of the same site, with an
+  optional `?query`.
+- **Status.** `permanent: true` answers `308`, `false` `307`. `status` (`301`, `302`, `303`,
+  `307` or `308`) overrides it. In the file a redirect needs `permanent` or `status`; in the API
+  `permanent` defaults to `false`. Unknown keys in a rule (a typo like `statusCode`) are
+  refused, in the file and in the API.
+
+The edge applies them in this order: the page of a paused owner, the canonical hostname redirect,
+the HTTPS redirect, `redirects` (a match answers with `Location` and an empty body), `rewrites`
+(applied once, never chained), then routes, Pages, the cache and the origin, which all see the
+rewritten path. The origin gets the rewritten path and query.
+[Header rules](/mycel/sites/sites-and-tunnels#header-rules) still match the path the visitor
+asked for. A rewrite to a Pages page serves it directly, with no redirect for `html_handling`.
+To send a rewritten path to the origin, add a route for the rewritten path: with the rewrite
+`^/api/v1/(.*)$` to `/v1/$1` above, a route for `/v1/*` to `origin`. Paths that a route sends to
+the origin bypass the cache. Where a rewritten path does go through the cache, the answer is
+stored under the rewritten path, so purge that path, not the one the visitor asked for.
+
+### Checks and tests
+
+Before anything is uploaded, `mycel deploy` checks the rules, and the API checks them on every
+change (`400` with the reason): the patterns compile, the destinations are well formed and the
+placeholders exist. Each redirect to the same site (a path, or a URL on one of the site's
+hostnames) is followed through the redirects with sample values. A cycle, or more than 10
+redirects in a row, is refused and the chain is printed:
+
+```text
+mycel.jsonc: redirect 1 ("/a"): redirect loop: /a -> /b -> /a
+```
+
+The loop check is best effort. `tests` checks the paths you name on every deploy: `redirect` is
+the expected `Location`, `rewrite` the expected served path, and a test with neither expects the
+path to be left alone. Failing tests are listed (`mycel.jsonc: 1 of 2 tests failed:`, then one
+line per test). Tests are not sent to the API.
+
+## How files are served
+
+- `Content-Type` comes from the file's extension. Files without one (Next.js writes
+  `opengraph-image`) are recognized by their first bytes for common binary formats (PNG, JPEG,
+  GIF, WebP, AVIF, ICO, PDF, WOFF, WebAssembly, WebM). Text is never guessed.
+- The `ETag` is the file's hash, so revalidations answer `304`.
+- The edge compresses with brotli, zstd or gzip, as for
+  [cached responses](/mycel/sites/cache#compression). Pages answers do not go through the edge
+  cache.
+- Answers carry `x-mycel-cache: HIT`. Routes to the origin carry `BYPASS`.
+- [Header rules](/mycel/sites/sites-and-tunnels#header-rules) of the site apply, e.g. long
+  caching for hashed build files:
+
+```bash
+mycel site header-rule add web '/assets/*' \
+  --set 'Cache-Control: public, max-age=31536000, immutable'
+```
+
+## Limits
+
+| | Default |
+| --- | --- |
+| Size of one file | 25 MiB (`max_file_size`) |
+| Files in one version | 20,000 (`max_files`) |
+| Stored files per owner | 1 GiB (`max_stored_per_owner`); more is `413` `too_large` |
+| Redirects, rewrites, tests (each) | 100 |
+
+The CLI refuses a file over 25 MiB before it uploads anything, whatever the server's
+`max_file_size`. The API refuses a file over its own `max_file_size` with `413`. An owner's own
+Pages storage limit replaces the default: see
+[Limits per owner](/mycel/self-hosting/api#limits-per-owner).
+
+## Configuration
+
+`[pages]` in `mycel.toml` sets where files are kept and the limits:
+
+```toml title="/etc/mycel/mycel.toml"
+[pages]
+# dir = "/var/lib/mycel/pages"          # uploaded files on the API node
+# edge_dir = "/var/lib/mycel/assets"    # files of the served versions on each edge
+# max_file_size = "25M"
+# max_files = 20000
+# keep_versions = 20
+# uncommitted_ttl = "24h"
+# max_stored_per_owner = "1G"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dir` | `pages` in `state_dir` | Uploaded files, on the API node |
+| `edge_dir` | `assets` in `state_dir` | Files of the versions an edge serves |
+| `max_file_size` | `25M` | Largest file |
+| `max_files` | `20000` | Most files in one version |
+| `keep_versions` | `20` | Inactive versions a site keeps besides the active one, at most 100; `0` keeps only the active one |
+| `uncommitted_ttl` | `24h` | How long an uploaded file that no version uses is kept after its last upload or check |
+| `max_stored_per_owner` | `1G` | Most bytes of files one owner keeps; uploads beyond it get `413` |
+
+One API node takes the uploads and keeps the files. Edges fetch the files of a new version from
+the API and check each one against its hash.
+
+<Callout type="note" title="On miggi only: the miggi CLI">
+  The `miggi` CLI deploys the same `mycel.jsonc`: `miggi deploy` is short for
+  `miggi pages deploy`. A site without an origin is **Serve from: Pages** in the dashboard.
+
+  With `hostnames` and the other [site settings](#site-settings-in-myceljsonc) in the file, the
+  deploy creates the site when it is missing, prints the DNS records it wrote (and a warning for
+  domains not delegated to miggiDNS), then uploads the files. `owner_hints` is for self-hosted
+  Mycel only: the `miggi` CLI refuses it with "not available on miggi".
+
+  `miggi pages init` sets a project up: it finds the build output (Next.js with
+  `output: "export"`, Astro, Vite) and writes `mycel.jsonc`. It never creates the site, the
+  first deploy does. For a new site it writes `hostnames` from `--hostname` (repeatable, from
+  any of your domains) or, with `--zone`, the apex and `www` of that domain; with the zone's
+  default hostnames it also writes `canonical_hostname` and `https_redirect`, and `--origin`
+  adds an `origin`. For an existing site it writes the settings that differ from the defaults,
+  so the first deploy changes nothing. In a terminal it asks for what is missing; in scripts
+  pass `--site`, or `--zone` alone for a new site named after the domain's first label.
+
+  ```bash
+  miggi pages init --site web --zone example.com
+  miggi deploy
+  miggi deploy --no-upload   # settings and routes only
+  miggi sites unlink web     # hand a managed site back
+  miggi pages versions web
+  miggi pages rollback web   # the version before the served one
+  miggi pages deactivate web --yes
+  ```
+
+  Create the token in the dashboard under Account → API tokens with the scopes `pages:deploy`
+  and, for a file with `hostnames`, `sites:write` (`--replace-records` also needs
+  `records:write`). Limit it to the zones of the site's hostnames for use in CI: a token
+  limited to zones deploys only to sites whose hostnames all lie in them. The site's **Pages**
+  tab in the dashboard lists the versions, rolls back and shows the site's routes.
+</Callout>

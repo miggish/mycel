@@ -1,0 +1,18 @@
+{
+  "kind": "token",
+  "token": {
+    "id": "0123456789abcdef",
+    "name": "deploy",
+    "owner": null,
+    "scopes": [
+      "sites:write",
+      "tunnels:read",
+      "tokens:manage"
+    ],
+    "created_by": "local",
+    "created_at": 1763300000,
+    "expires_at": 1763400000,
+    "last_used_at": null,
+    "revoked_at": null
+  }
+}

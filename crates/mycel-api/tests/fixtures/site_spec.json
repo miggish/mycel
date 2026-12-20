@@ -1,0 +1,21 @@
+{
+  "name": "web",
+  "hostnames": [
+    "web.example.com"
+  ],
+  "origin": "tunnel:app",
+  "owner_hints": true,
+  "cache": true,
+  "cache_rules": [
+    {
+      "path": "/_next/static/*",
+      "action": {
+        "ttl": 31536000
+      }
+    },
+    {
+      "path": "/api/*",
+      "action": "bypass"
+    }
+  ]
+}

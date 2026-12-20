@@ -1,0 +1,162 @@
+---
+title: Cache
+description: What the edge stores, how long, how it compresses, and how to purge it.
+---
+
+Every edge caches responses on its own disk. The cache is on by default, for every site. It stores
+only what the origin allows, or what a [cache rule](#rules) gives a lifetime, and it survives
+restarts.
+
+## What is stored
+
+The edge follows the rules for shared caches (RFC 9111). `CDN-Cache-Control` wins over
+`Cache-Control` when the origin sends both (RFC 9213).
+
+| The origin sends | The edge |
+| --- | --- |
+| `Cache-Control: max-age`, `s-maxage` or `Expires` | Stores it for that long |
+| `no-store`, `private`, `Set-Cookie` or `Vary: *` | Never stores it |
+| `no-cache` | Stores it, but asks the origin before every use |
+| None of these | Stores it only if a [rule](#rules) gives it a TTL |
+
+Only `GET` responses are stored, and only complete ones (`206` never). Requests with
+`Authorization` always bypass the cache, whatever the response says.
+
+Redirects from the site's settings and rules, and the edge's own error pages, carry no
+`x-mycel-cache`. With the edge's cache on, each answer from the origin or the cache carries one:
+
+| Value | Meaning |
+| --- | --- |
+| `HIT` | Fresh copy from the edge |
+| `STALE` | Stale copy: revalidated in the background (`stale-while-revalidate`), or the origin failed (`stale-if-error`) |
+| `REVALIDATED` | Stale copy the origin confirmed with `304 Not Modified` |
+| `MISS` | No usable copy: fetched from the origin |
+| `UNCACHEABLE` | Fetched from the origin; the response may not be stored |
+| `BYPASS` | Sent to the origin without filling the cache: not `GET` or `HEAD`, `Authorization`, WebSocket, a `bypass` rule, a route to the origin, the cache is off for the site, or a `HEAD` or `Range` request for something not stored |
+
+When the same missing URL is requested many times at once, the edge fetches it from the origin
+once. The other visitors stream the body while it arrives. A visitor that does not accept its
+content coding gets the stored copy once it is complete, and one whose `Vary` headers select
+another variant fetches its own.
+
+From a stored copy, the edge answers `Range`, `If-None-Match`, `If-Modified-Since` and `HEAD`
+itself. A stale copy with an `ETag` or `Last-Modified` is revalidated with a conditional request,
+so an unchanged file costs the origin only a `304`.
+
+## Rules
+
+Many origins send no `Cache-Control`. A static site behind nginx, for example, is never stored
+until you add rules. A rule maps a path pattern to a TTL, or to `bypass`. The edge tries the rules
+in order and the first match wins. A TTL is used only when the origin sends no lifetime of its own.
+
+```bash
+mycel site cache-rule add blog '/_next/static/*' 1y
+mycel site cache-rule add blog '/api/*' bypass
+mycel site cache-rule add blog '*' 5m
+mycel site cache-rule list blog
+mycel site cache-rule remove blog 2
+```
+
+A site managed by its `mycel.jsonc` is changed in that file, not here: see
+[Site settings in mycel.jsonc](/mycel/sites/pages#site-settings-in-myceljsonc). In the API and in
+the file, the rules are `cache_rules`; see [API](/mycel/self-hosting/api#cache).
+
+| Part | Meaning |
+| --- | --- |
+| Pattern | Matched against the path without the query. `*` matches anything, `/` included. Starts with `/` or `*` |
+| TTL | `30s`, `5m`, `2h`, `7d`, `1y`, or plain seconds; at most a year |
+| `bypass` | The edge never looks up or stores these paths |
+| `--position` | On `add`: insert at this place (1 is first). Default: last |
+
+<Callout type="note" title="Cookies">
+  A TTL rule never applies to a request that carries a cookie. Only the origin's own headers can
+  make such a response shared, so a rule cannot leak a page that depends on who is logged in. A
+  `bypass` rule applies to it as to any request.
+</Callout>
+
+To turn the cache off for a site, or on again:
+
+```bash
+mycel site update blog --cache off
+```
+
+## Purge
+
+A purge removes stored responses on every edge. It works for the whole site, one URL, a URL
+prefix or a cache tag.
+
+```bash
+mycel cache purge blog                                   # everything of the site
+mycel cache purge blog --url https://blog.example.com/about
+mycel cache purge blog --prefix https://blog.example.com/img/
+mycel cache purge blog --tag posts
+```
+
+Tags come from the origin: `Cache-Tag: posts, home` on a response tags it with `posts` and
+`home`. The edge keeps the header for purges and does not pass it on to visitors.
+
+The store records each purge with the config version. Every edge applies it with its next config
+update, usually within a second. An edge that was offline catches up when it comes back. If it was
+away longer than 7 days, it drops its whole cache instead.
+
+## Compression
+
+The edge stores one uncompressed copy of each response. If the origin sent it compressed (gzip,
+brotli or zstd), the edge decodes it first. After storing a compressible body, a background thread
+makes a brotli, a zstd and a gzip copy of it. Each visitor gets the smallest copy its
+`Accept-Encoding` allows.
+
+| | |
+| --- | --- |
+| Compressed types | `text/*`, JavaScript, JSON, XML, CSS, SVG, wasm, `ttf` and `otf` fonts, icons |
+| Not compressed | Images, video, archives and `woff2`: they are compressed already |
+| Size | 1 KiB to 32 MiB |
+| Levels | Brotli 11, zstd 19 and gzip 9 for responses fresh for an hour or more (up to 4 MiB); brotli 5, zstd 3 and gzip 6 for the rest |
+
+A copy is kept only if it saves at least 5 %. Until the copies exist, visitors get the
+uncompressed body. This usually takes less than a second. Range requests always get the
+uncompressed body.
+
+Compressed responses carry `Vary: Accept-Encoding` and an `ETag` with the coding appended
+(`"abc"` becomes `"abc-br"`). If the origin compresses on its own, that doesn't matter: the edge
+stores the decoded body either way.
+
+Bodies are stored by their BLAKE3 hash, so a file stored under several URLs, or by several sites,
+is kept once and compressed once.
+
+## Configuration
+
+The `[cache]` section in `mycel.toml` sets where the cache lives and how big it gets on this edge.
+Every key is optional.
+
+```toml title="/etc/mycel/mycel.toml"
+[cache]
+# enabled = true
+# dir = "/var/lib/mycel/cache"
+# max_disk = "10G"
+# max_ram = "256M"
+# max_object = "1G"
+# max_ram_object = "1M"
+# compress = true
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Turn the cache off on this edge |
+| `dir` | `cache` in `state_dir` | Where bodies and the index live |
+| `max_disk` | `10G` | Bodies on disk. Over it, the least recently used entries go until it is at 90 % |
+| `max_ram` | `256M` | Hot small bodies kept in memory |
+| `max_object` | `1G` | Larger responses pass through without being stored |
+| `max_ram_object` | `1M` | Bodies up to this size are kept in memory after a hit |
+| `compress` | `true` | Make brotli, zstd and gzip copies |
+
+Sizes take `K`, `M`, `G` and `T` (powers of 1024) or plain bytes.
+
+Bodies up to 16 KiB live in the index. Larger ones are files under `dir`, synced to disk in one go
+every 10 seconds, before the index is. After a crash, the edge loses at most those seconds; it
+never serves a broken body.
+
+<Callout type="tip" title="systemd">
+  With the shipped unit, the default `dir` is writable. A `dir` outside `/var/lib/mycel` needs
+  `ReadWritePaths=` in the unit.
+</Callout>

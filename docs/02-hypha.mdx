@@ -1,0 +1,446 @@
+---
+title: hypha
+description: The origin agent. How it enrolls, finds the edges and picks the local service, on miggi and on your own edges.
+---
+
+hypha runs next to your origin. It dials out to the edges over QUIC with mutual TLS and answers
+their requests from local services, so the origin needs no public IP and no open port. It works
+the same with the miggi edge and with an edge you run yourself.
+
+A first setup goes through [Install](#install), [Enroll](#enroll),
+[Configuration](#configuration) and [Run as a service](#run-as-a-service) below. The enroll
+command comes from your own edge
+([Origin with hypha](/mycel/self-hosting/install#origin-with-hypha)) or from the miggi dashboard
+([Connect a server](/mycel/connect-a-server)).
+
+## Install
+
+hypha is a single binary. Each [release](https://github.com/miggish/mycel/releases) has it for
+Linux on x86_64 and aarch64, built statically (`hypha-x86_64-linux-musl`,
+`hypha-aarch64-linux-musl`), with a `SHA256SUMS` file. Download the latest one for your
+machine, check it and install it:
+
+```bash
+arch=$(uname -m)   # x86_64 or aarch64
+base=https://github.com/miggish/mycel/releases/latest/download
+curl -fL -O "$base/hypha-$arch-linux-musl" -O "$base/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+sudo install -m 0755 "hypha-$arch-linux-musl" /usr/local/bin/hypha
+```
+
+Or build it from the source with a recent Rust toolchain and a C compiler (`build-essential` on
+Debian):
+
+```bash
+git clone https://github.com/miggish/mycel
+cd mycel
+cargo build --release -p hypha
+sudo install -m 0755 target/release/hypha /usr/local/bin/
+```
+
+hypha runs as a user of its own and keeps its credentials in `/var/lib/hypha`. Create both:
+
+```bash
+sudo useradd --system --home /var/lib/hypha --shell /usr/sbin/nologin hypha
+sudo install -d -o hypha -g hypha -m 0700 /var/lib/hypha
+```
+
+## Enroll
+
+Enrolling trades a one-time token for a client certificate. hypha makes its key on the
+machine; the key never leaves it.
+
+### With a tunnel token
+
+The token (`hypha1_…`) holds where to connect, the fingerprint of the edge CA and a one-time
+secret: `hypha1_` followed by the base64url form of
+`{"endpoint": "host:port", "ca": "<SHA-256 of the edge CA>", "secret": "mycel_enroll_…"}`.
+On your own edge, `mycel tunnel create app` and `mycel tunnel token app` print it as a
+`hypha enroll` command, and the API returns it as `tunnel_token`; see
+[Self-hosting](/mycel/self-hosting/install#origin-with-hypha).
+
+<Callout type="note" title="On miggi">
+  The dashboard shows the command under **Tunnels** → **Create tunnel**, or **New command** on
+  an existing tunnel.
+</Callout>
+
+Run the command as the `hypha` user, with `--credentials-dir` added:
+
+```bash
+sudo -u hypha hypha enroll hypha1_… --credentials-dir /var/lib/hypha
+```
+
+hypha dials the endpoint from the token and trusts the edge only if the certificate chain it
+presents holds the CA with that fingerprint. It keeps the CA (`edge-ca.pem`) and the endpoint
+(`endpoint`) next to its key and certificate, and sends the one-time secret. A token works
+once and expires after 24 hours.
+
+### With flags
+
+An edge without a public tunnel endpoint (see
+[Self-hosting](/mycel/self-hosting/install#tunnel-endpoint)) prints the details as flags
+instead. Copy `edge-ca.pem` from the edge's state directory to the origin, into a file the
+`hypha` user can read, and enroll as that user:
+
+```bash
+sudo install -o hypha -g hypha -m 0644 edge-ca.pem /var/lib/hypha/edge-ca-pin.pem
+sudo -u hypha hypha enroll \
+  --edge edge.example.com:443 \
+  --server-name edge.example.com \
+  --edge-ca /var/lib/hypha/edge-ca-pin.pem \
+  --token mycel_enroll_… \
+  --credentials-dir /var/lib/hypha
+```
+
+hypha keeps its own copy as `edge-ca.pem` in the credentials directory, so the copied file can
+go afterwards.
+
+| Flag | Meaning |
+| --- | --- |
+| `--edge` | `host:port` of the edge's tunnel listener |
+| `--server-name` | Name in the edge's server certificate |
+| `--edge-ca` | The edge CA to pin, `edge-ca.pem` from the edge's state directory |
+| `--token` | The enrollment token, `mycel_enroll_…` |
+
+### Credentials
+
+`--credentials-dir` defaults to `credentials_dir` from the config, else `/etc/hypha`. The
+directory then holds:
+
+| File | |
+| --- | --- |
+| `hypha.key` | The agent's private key (mode `0600`) |
+| `hypha.pem` | Its client certificate; it names the tunnel. Valid for 90 days, renewed by hypha |
+| `edge-ca.pem` | The CA the edges' certificates must chain to |
+| `endpoint` | `host:port` to dial first: the token's endpoint, or the `--edge` address |
+| `edges.json` | The edges hypha learned. A cache, rewritten when the list changes |
+
+Enroll as the user hypha runs as, so it can read the key. hypha must be able to write to the
+directory to keep `edges.json`; if it cannot, it keeps the list in memory and logs a warning.
+
+hypha refuses to enroll while `hypha.pem` is in the credentials directory. To enroll again,
+with a new token, remove `hypha.pem` first; the new enrollment replaces the key, the CA and the
+`endpoint` file. Remove `edges.json` too when the agent moves to other edges: otherwise hypha
+starts with the old list.
+
+### Certificate renewal
+
+The client certificate is valid for 90 days. When less than 30 days are left, hypha asks for a
+new one over one of its connections, on the same key, and writes it to `hypha.pem` (it keeps
+the file's permissions). New connections use the new certificate at once. hypha then replaces
+its other connections, one at a time: it opens a connection with the new certificate, and once
+the edge accepted it, closes the old one. Requests and WebSockets still in flight on an old
+connection are cut, once per renewal. A connection that cannot be replaced stays up and is
+tried again at a later check (hypha checks hourly). A refused or failed renewal is tried again
+later over another connection, with a growing pause.
+
+hypha must be able to write to the credentials directory for this. If it cannot, it uses the
+new certificate until it stops, logs a warning, and tries the write again an hour later; after
+a restart it starts with the old certificate from the file.
+The [service unit](#run-as-a-service) keeps `/var/lib/hypha` writable (`StateDirectory=hypha`);
+with the credentials in another directory, add it to `ReadWritePaths=`.
+
+A frozen or paused owner's agents renew too. Deleting the tunnel revokes its agents: the edge
+refuses their renewal and their next connection. An agent whose certificate expired cannot
+connect: enroll it again (`mycel tunnel token`, remove `hypha.pem`, `hypha enroll`).
+`mycel tunnel show` warns for an agent whose connections hold a certificate that expires
+within 30 days. A warning that stays means the renewal or the move of its connections to the new
+certificate fails; hypha's log says why.
+
+## Configuration
+
+hypha reads `hypha.toml` in the current directory, or the file given with `--config`. Create
+the directory with `sudo install -d -m 0755 /etc/hypha`, then `/etc/hypha/hypha.toml`. The
+smallest file sends every request to one local service:
+
+```toml title="/etc/hypha/hypha.toml"
+credentials_dir = "/var/lib/hypha"
+
+[[ingress]]
+service = "http://127.0.0.1:3000"
+```
+
+The token gives hypha the address to connect to, and the edge sends it the list of all edges.
+Check the file and the credentials:
+
+```bash
+sudo -u hypha hypha --config /etc/hypha/hypha.toml check
+```
+
+It loads the config, the credentials and the ingress rules, and prints one line that says how
+hypha finds the edges:
+
+```text
+/etc/hypha/hypha.toml: OK, tunnel 3f6c…, edges found via …:443 (0 known), 1 ingress rule(s)
+```
+
+All keys:
+
+```toml title="/etc/hypha/hypha.toml"
+credentials_dir = "/var/lib/hypha"
+# connections = 2                       # per edge
+# endpoint = "tunnel.example.com:443"   # default: the file `endpoint`
+
+[[ingress]]
+hostname = "app.example.com"
+service = "http://127.0.0.1:3000"
+
+[[ingress]]
+service = "http_status:404"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `credentials_dir` | required | Written by `hypha enroll` |
+| `connections` | `2` | Connections kept open to each edge |
+| `endpoint` | the file `endpoint` | `host:port` to dial to find the edges |
+| `[[edge]]` | none | Fixed edges instead of finding them; see below |
+| `[[ingress]]` | required | Rules, see [Ingress rules](#ingress-rules) |
+
+| Option | |
+| --- | --- |
+| `--config`, `-c` | Config file, default `hypha.toml` |
+| `--log-format` | `text` (default, colored on a terminal) or `json` (one object per line) |
+
+## Finding the edges
+
+An edge serves a tunnel through the agents connected to it. Without a
+[relay](/mycel/self-hosting/remote-edges#relay-between-edges) between the edges, it has no other
+way to reach them. So hypha keeps `connections` connections to **every** edge.
+
+Without `[[edge]]` entries, hypha finds the edges itself. This is what you want with a set of
+edges that can change:
+
+1. It dials the endpoint. On the endpoint, the edge's certificate must come from the edge CA;
+   its name does not matter, since the endpoint can lead to any edge.
+2. That edge sends the list of all edges, and every change to it.
+3. hypha connects to each listed edge. Listed edges must also present their own name.
+4. While the list is empty, or no listed edge can be reached, hypha dials the endpoint again.
+   Each of those connections starts at another of the addresses the endpoint's name resolves
+   to. They stop once a listed edge is up.
+
+Each edge puts its listener in the store: its `advertise` address, its `pop` and its server
+name. hypha keeps the list in `edges.json` in the credentials directory.
+
+hypha resolves every name on each connection attempt and tries its addresses in the order the
+resolver gives, until one completes the handshake: 3 seconds per address while more are left,
+10 seconds for the last one. A reconnect starts with the address that worked last. An
+IPv6-only machine therefore reaches the edges over IPv6 and an IPv4-only one over IPv4, as long
+as the edges' names have both A and AAAA records.
+
+An agent enrolled with flags uses its `--edge` address as the endpoint. To dial something else,
+such as a name with every edge's address, set `endpoint` in `hypha.toml`; it takes precedence
+over the `endpoint` file and needs no new enrollment.
+
+### Fixed edges
+
+With `[[edge]]` entries, hypha connects to exactly those and nothing else:
+
+```toml
+[[edge]]
+address = "pop-a.edge.example.com:443"
+server_name = "pop-a.edge.example.com"
+
+[[edge]]
+address = "pop-b.edge.example.com:443"
+server_name = "pop-b.edge.example.com"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `address` | `host:port` of the edge's tunnel listener |
+| `server_name` | Name in that edge's server certificate |
+
+Use this only for your own edges, when you want to pin the agent to some of them. A new edge
+is not used until you add it here.
+
+## Ingress rules
+
+hypha picks the local service for each request by its rules. The first match wins, and the
+last rule must match everything (no `hostname` and no `path`).
+
+```toml
+[[ingress]]
+hostname = "app.example.com"
+path = "/api/*"
+service = "http://localhost:8080"
+
+[[ingress]]
+hostname = "*.example.com"
+service = "http://localhost:3000"
+
+[[ingress]]
+service = "http_status:404"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `hostname` | `app.example.com` or `*.example.com`; leave out to match every host |
+| `path` | `/exact` or `/prefix/*`; leave out to match every path |
+| `service` | `http://host:port`, `https://host:port` (see below), or `http_status:404` to answer with that status |
+
+### HTTPS services
+
+A service can speak TLS. Put `https://` in front of it. The service has no path.
+
+```toml
+[[ingress]]
+hostname = "app.example.com"
+service = "https://app.internal:8443"
+ca = "/etc/hypha/internal-ca.pem"
+server_name = "app.internal"
+```
+
+By default hypha checks the service's certificate: it must chain to a public CA and match the
+service's host. Change that with these keys, which only apply to `https://` services:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `verify` | `public` | `public`, or `none` to accept any certificate |
+| `ca` | public CAs | PEM file of the CA to trust instead of the public ones, for a private CA. Read at start; `hypha check` fails if it cannot |
+| `server_name` | the service's host | Name sent as SNI and checked against the certificate |
+
+`verify` and `ca` exclude each other.
+
+<Callout type="warning" title="verify = none">
+  With `verify = "none"` anyone on the path between hypha and the service can read and change
+  the traffic. Use `ca` to trust a private CA instead. `hypha check` warns about every rule
+  with `verify = "none"`.
+</Callout>
+
+When the TLS connection to the service fails, the visitor sees `525` (handshake failed) or
+`526` (certificate check failed), as with an `https://` origin.
+
+<Callout type="note">
+  Which hostnames reach a tunnel at all is set on the edge, by its sites. Ingress rules only
+  choose between local services.
+</Callout>
+
+The service gets the visitor's `Host` header unchanged, plus `X-Forwarded-For`,
+`X-Forwarded-Proto` and `x-mycel-id`. See
+[What the origin receives](/mycel/sites/sites-and-tunnels#what-the-origin-receives).
+
+## Health checks
+
+An ingress rule with an `http://` or `https://` service can have its service checked:
+
+```toml
+[[ingress]]
+hostname = "app.example.com"
+service = "http://127.0.0.1:3000"
+health = { path = "/healthz", interval = "10s" }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `path` | required | Path hypha asks with `GET`. The rule's hostname is the `Host` header when it is an exact name; an `https://` service uses the rule's TLS settings |
+| `interval` | `10s` | Time between checks, for example `500ms`, `10s` or `1m` |
+
+A `2xx` or `3xx` answer within the interval (at most 5 seconds) passes. The first result counts
+at once. After that, two failed checks in a row take the service down, and one passing check
+brings it back. hypha tells every edge, and the edges send the rule's requests to another agent
+of the tunnel while one is healthy, and to this one when none is. See
+[Failover](/mycel/sites/failover#health-checks). The tunnel's connector list
+([`GET …/connectors`](/mycel/self-hosting/api#connectors)) shows the failing rules per session.
+
+<Callout type="note" title="On miggi">
+  The tunnel's page shows the result per connector in its **Health** column.
+</Callout>
+
+## WebSockets
+
+WebSocket handshakes reach the service with both `Connection: upgrade` and `Upgrade: websocket`.
+After the service's `101`, hypha passes the bytes both ways until both sides have closed. See
+[WebSockets](/mycel/sites/sites-and-tunnels#websockets).
+
+## Run
+
+```bash
+hypha --config /etc/hypha/hypha.toml
+```
+
+hypha keeps its connections up and reconnects with backoff. Request and response bodies stream
+in both directions.
+
+### Run as a service
+
+Create `/etc/systemd/system/hypha.service`:
+
+```ini title="/etc/systemd/system/hypha.service"
+[Unit]
+Description=hypha, the Mycel origin agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/hypha --config /etc/hypha/hypha.toml --log-format json
+User=hypha
+Group=hypha
+StateDirectory=hypha
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2s
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now hypha
+journalctl -u hypha -f
+```
+
+`StateDirectory=hypha` keeps `/var/lib/hypha` writable while the rest of the system is
+read-only for hypha. If your service listens on another machine in your network, hypha can
+reach it too: use its address in `service`. `systemctl status hypha` and `journalctl -u hypha`
+show whether it is connected.
+
+### Firewall
+
+hypha only dials out: UDP to the port of each edge's tunnel listener, 443 unless the edge sets
+another one. A stateful firewall lets the replies in on its own. A stateless one must allow
+incoming UDP from those source ports.
+
+### Several machines
+
+A tunnel can have several agents, for example one per server behind a load-balanced service.
+Each enrolls with its own token. The edge sends each request to the agent session with the
+fewest requests in flight. A failed request goes to another agent: see
+[Failover](/mycel/sites/failover#tunnels-with-several-agents).
+
+## Protocol
+
+Edges and hypha speak tunnel protocol version 1, with the ALPN `mycel-tunnel-v1`. The agent's
+`Hello` names the version; an edge refuses a `Hello` that names another. Right after `Hello`,
+the agent sends its details: version, hostname, OS and architecture. After `Welcome`, the edge
+sends the edge list, and again whenever it changes. The agent sends its health reports on the
+same control stream, and renews its certificate there: it sends `Renew` with a request ID and
+a certificate signing request on its key. The edge answers with the same ID: `Renewed` with a
+certificate for the tunnel of the one the connection presented, or `RenewRefused`, which does
+not end the session. The edge works on one `Renew` per connection at a time and refuses another
+one it reads before it has sent the answer.
+
+A request stream that starts with an upgrade head carries raw bytes both ways after the
+service's `101`; the edge passes on WebSocket upgrades only. One agent connection carries at
+most 3,072 upgraded streams. Upgrades go only to agents connected to the edge the visitor
+reached: they are not relayed to another edge.
+
+Enrolling with a tunnel token needs an edge at the endpoint that presents the edge CA in its
+certificate chain.

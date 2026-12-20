@@ -1,0 +1,17 @@
+{
+  "id": "6f1c2a3b-4d5e-4f60-8172-839405a6b7c8",
+  "owner": "acme",
+  "name": "web",
+  "hostnames": [
+    "web.example.com",
+    "*.web.example.com"
+  ],
+  "origin": "tunnel:app",
+  "tunnel_id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "owner_hints": false,
+  "cache": false,
+  "cache_rules": [],
+  "https_redirect": true,
+  "created_at": 1763300000,
+  "updated_at": 1763300100
+}

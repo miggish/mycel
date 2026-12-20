@@ -1,0 +1,141 @@
+{
+  "from": 1794932940,
+  "to": 1794936571,
+  "step": 60,
+  "series": [
+    {
+      "t": 1794936540,
+      "requests": 9,
+      "other": 0,
+      "s2xx": 6,
+      "s3xx": 0,
+      "s4xx": 1,
+      "s5xx": 0,
+      "edge_errors": 2,
+      "hit": 1,
+      "stale": 0,
+      "revalidated": 0,
+      "miss": 2,
+      "uncacheable": 1,
+      "bypass": 1,
+      "bytes_out": 547,
+      "bytes_in": 33,
+      "origin_time": {
+        "count": 6,
+        "p50": 256.0,
+        "p90": 675.59,
+        "p99": 982.29
+      }
+    }
+  ],
+  "totals": {
+    "requests": 9,
+    "other": 0,
+    "s2xx": 6,
+    "s3xx": 0,
+    "s4xx": 1,
+    "s5xx": 0,
+    "edge_errors": 2,
+    "hit": 1,
+    "stale": 0,
+    "revalidated": 0,
+    "miss": 2,
+    "uncacheable": 1,
+    "bypass": 1,
+    "bytes_out": 547,
+    "bytes_in": 33,
+    "origin_time": {
+      "count": 6,
+      "p50": 256.0,
+      "p90": 675.59,
+      "p99": 982.29
+    }
+  },
+  "pops": [
+    {
+      "pop": "pop-c",
+      "requests": 9,
+      "bytes_out": 547,
+      "origin_time": {
+        "count": 6,
+        "p50": 256.0,
+        "p90": 675.59,
+        "p99": 982.29
+      }
+    }
+  ],
+  "sites": [
+    {
+      "site_id": "10b959be-a628-4be3-9ffa-db8212d5997d",
+      "site": "web",
+      "requests": 5,
+      "bytes_out": 30,
+      "hit": 1,
+      "stale": 0,
+      "revalidated": 0,
+      "miss": 2
+    },
+    {
+      "site_id": "1ba05842-29f6-4a28-81cc-6bbbe28a45f8",
+      "site": "plain",
+      "requests": 2,
+      "bytes_out": 10,
+      "hit": 0,
+      "stale": 0,
+      "revalidated": 0,
+      "miss": 0
+    },
+    {
+      "site_id": "aef52166-6a3f-42a7-a2df-a8612a459098",
+      "site": "tun",
+      "requests": 1,
+      "bytes_out": 264,
+      "hit": 0,
+      "stale": 0,
+      "revalidated": 0,
+      "miss": 0
+    },
+    {
+      "site_id": "8d2f29e8-bc78-4898-aea3-d30dd9872171",
+      "site": "down",
+      "requests": 1,
+      "bytes_out": 243,
+      "hit": 0,
+      "stale": 0,
+      "revalidated": 0,
+      "miss": 0
+    }
+  ],
+  "hostnames": [
+    {
+      "site_id": "10b959be-a628-4be3-9ffa-db8212d5997d",
+      "hostname": "web.test",
+      "requests": 3,
+      "bytes_out": 19
+    },
+    {
+      "site_id": "10b959be-a628-4be3-9ffa-db8212d5997d",
+      "hostname": "*.apps.test",
+      "requests": 2,
+      "bytes_out": 11
+    },
+    {
+      "site_id": "1ba05842-29f6-4a28-81cc-6bbbe28a45f8",
+      "hostname": "plain.test",
+      "requests": 2,
+      "bytes_out": 10
+    },
+    {
+      "site_id": "aef52166-6a3f-42a7-a2df-a8612a459098",
+      "hostname": "tun.test",
+      "requests": 1,
+      "bytes_out": 264
+    },
+    {
+      "site_id": "8d2f29e8-bc78-4898-aea3-d30dd9872171",
+      "hostname": "down.test",
+      "requests": 1,
+      "bytes_out": 243
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+---
+title: Connect a server
+description: Serve a site from your own server through a tunnel, set up in the miggi dashboard.
+---
+
+<Callout type="note" title="On miggi only">
+  This guide uses the miggi dashboard and the edges miggi runs. Running your own edges? Start
+  with [Self-hosting](/mycel/self-hosting);
+  [Install an edge](/mycel/self-hosting/install#origin-with-hypha) connects a first origin to
+  them.
+</Callout>
+
+This guide connects one of your servers to the miggi edge with **hypha** and serves a site
+from it. hypha only dials out, so the server needs no public IP address and no open port.
+
+```text
+visitor ──HTTPS──▶ miggi edge ──tunnel (QUIC, UDP 443)──▶ hypha ──HTTP──▶ your service
+```
+
+You need:
+
+- A domain in your miggi account whose nameservers point to miggi. The site's DNS records
+  go into the domain's zone. For a domain at another DNS provider, see
+  [DNS for your site](/mycel/sites/sites-and-tunnels#dns-for-your-site).
+- Mycel active for the account. Until it is, the dashboard shows how to activate it instead
+  of the forms below.
+- A Linux server with your service on it, for example on `http://127.0.0.1:3000`. It must be
+  able to send UDP to port 443 on the internet.
+
+## 1. Create a tunnel
+
+A tunnel is the connection between the edge and your server. Create one per machine or
+network.
+
+1. Open **Tunnels** in the dashboard.
+2. Enter a name, for example the server's name `homelab` (1 to 63 letters, digits, `-`, `_`
+   or `.`).
+3. Click **Create tunnel**.
+
+The dashboard shows a command:
+
+```bash
+hypha enroll hypha1_…
+```
+
+<Callout type="warning" title="Copy it now">
+  The command is shown once. It works once and expires after 24 hours. If you lose it, click
+  **New command** in the tunnel's row for a new one.
+</Callout>
+
+## 2. Install hypha
+
+Install the hypha binary, and create the `hypha` user and its state directory
+`/var/lib/hypha`, as described in [hypha: Install](/mycel/hypha#install). The steps are the same
+for the miggi edge and for an edge of your own.
+
+## 3. Enroll
+
+Run the command from step 1 as the `hypha` user, with `--credentials-dir` added:
+
+```bash
+sudo -u hypha hypha enroll hypha1_… --credentials-dir /var/lib/hypha
+```
+
+hypha creates a private key, checks that the edge is the one named in the token and gets a
+client certificate for the tunnel. The key never leaves the server. In the dashboard, the
+tunnel's status changes from **No agent yet** to **Enrolled**. More on enrolling:
+[hypha: Enroll](/mycel/hypha#enroll).
+
+## 4. Configure
+
+Tell hypha which local service answers the requests. Create the directory with
+`sudo install -d -m 0755 /etc/hypha`, then `/etc/hypha/hypha.toml`:
+
+```toml title="/etc/hypha/hypha.toml"
+credentials_dir = "/var/lib/hypha"
+
+[[ingress]]
+service = "http://127.0.0.1:3000"
+```
+
+That is all hypha needs. The token gives hypha the address to connect to, and the edge sends
+it the list of all edges. For several services on one machine, add rules by hostname or path
+before the last one; see [Ingress rules](/mycel/hypha#ingress-rules). Check the file and the
+credentials with `sudo -u hypha hypha --config /etc/hypha/hypha.toml check`; see
+[hypha: Configuration](/mycel/hypha#configuration).
+
+## 5. Run as a service
+
+Install the systemd unit from [hypha: Run as a service](/mycel/hypha#run-as-a-service) and start
+it with `sudo systemctl enable --now hypha`.
+
+The tunnel's page in the dashboard shows the agent sessions per edge and the traffic through
+the tunnel.
+
+| Status | Meaning |
+| --- | --- |
+| **No agent yet** | No hypha has enrolled with this tunnel |
+| **Enrolled** | A hypha enrolled, but none is connected right now. Check `systemctl status hypha` and `journalctl -u hypha` |
+| **Connected** | At least one hypha is connected to an edge |
+| **Disabled** | Edges refuse this tunnel's agents. **Enable** turns it back on |
+
+## 6. Create a site
+
+A site puts hostnames behind the edge and names its origin. It belongs to your account, not to
+a domain: its hostnames can come from any of your domains.
+
+1. Open **Domains**, pick the domain of your hostnames, open its **Sites** tab and click
+   **Add site**.
+2. **Site name**: for example `web`.
+3. **Hostnames**: one per line, full names such as `example.com`, `www.example.com` or
+   `*.app.example.com`. Each must be in one of your domains.
+4. **Serve from**: **Tunnel**, and pick the tunnel from step 1.
+5. Click **Create site**.
+
+A new site starts with the HTTPS redirect, the edge cache and HTTP/3 on. Change them in the
+site's **Settings** and **Caching** pages; see [HTTPS](/mycel/sites/https) and
+[Cache](/mycel/sites/cache).
+
+The dashboard then opens the site, with a **Setup** box that lists what is still open: DNS
+records, the certificate, and a connected tunnel (for Pages: deployed files). It goes away once
+all are done. The DNS records miggi writes in the zones of your hostnames:
+
+- **A CNAME** for each hostname, pointing at `<site-id>.mycel.miggi.sh` (an ALIAS at the
+  domain itself). See [DNS for your site](/mycel/sites/sites-and-tunnels#dns-for-your-site).
+- For a wildcard, the `_acme-challenge` CNAME its certificate needs.
+
+<Callout type="warning" title="Conflicts">
+  A CNAME or ALIAS that points elsewhere, or an A or AAAA record that is not from miggi, is
+  never overwritten. The **Setup** box lists it as a conflict, and that name does not reach the
+  edge yet. Delete the old records in the domain's DNS zone. The box sees the change by itself;
+  to write missing records, click **Write missing records** there or **Check DNS records** in
+  the site's **Settings**.
+</Callout>
+
+The edge requests a certificate from Let's Encrypt as soon as the names reach it, usually
+within minutes. The site's **Certificate** page shows its state. After fixing DNS, **Renew
+now** tries again at once. Until the certificate is there, the site is served over plain HTTP.
+
+## 7. Check it
+
+```bash
+curl -I https://www.example.com/
+```
+
+A response from the edge carries `x-mycel-pop` (the edge that answered) and `x-mycel-id` (the
+request ID). If the edge cannot answer from your server, it shows an error page with that ID:
+
+| Error | Cause | What to do |
+| --- | --- | --- |
+| `502` Origin not connected | No hypha of the tunnel is connected to this edge | `systemctl status hypha` and its log; outgoing UDP to port 443 must be allowed |
+| `502` Origin unreachable | hypha is connected but cannot reach the service | Is the service running? Is the `service` address in `hypha.toml` right? |
+| `504` Origin timed out | The service took too long to start its answer | Check the service |
+| `421` Site not found on this edge | The hostname belongs to no site | Add it to the site's hostnames |
+| TLS error | No certificate yet | The site's **Certificate** page |
+
+A request that comes through but returns your service's own error (a `404` of your app, for
+example) means the tunnel works.
+
+## More machines, moving, removing
+
+- **Another server for the same site**: click **New command** on the same tunnel and repeat
+  steps 2 to 5 on it. The edge sends each request to the connected agent with the fewest
+  requests in flight.
+- **Reinstalled server**: **New command**, then enroll again. If `/var/lib/hypha/hypha.pem`
+  survived the reinstall, remove it first; hypha refuses to enroll while it exists.
+- **Pause a server**: stop hypha. **Disable** on the tunnel stops all of its agents.
+- **Remove**: delete the site first (its DNS records go with it), then the tunnel. A tunnel
+  that a site still uses cannot be deleted.
+
+All options of hypha: [hypha](/mycel/hypha).

@@ -1,0 +1,35 @@
+{
+  "site_id": "6f1c2a3b-4d5e-4f60-8172-839405a6b7c8",
+  "site": "web",
+  "hostnames": [
+    "web.example.com",
+    "shop.example.org",
+    "example.net",
+    "a.b.example.com"
+  ],
+  "covered": [],
+  "not_after": null,
+  "failures": 1,
+  "last_error": "not pointing at this edge yet: shop.example.org, example.net, a.b.example.com",
+  "next_attempt_at": 1771000600,
+  "zone_served": [
+    {
+      "hostname": "web.example.com",
+      "zone": "example.com",
+      "not_after": 1772000000
+    },
+    {
+      "hostname": "shop.example.org",
+      "zone": "example.org",
+      "not_after": 1773000000,
+      "fallback": true
+    },
+    {
+      "hostname": "example.net",
+      "zone": "example.net",
+      "not_after": 1774000000,
+      "fallback": true,
+      "retired": true
+    }
+  ]
+}

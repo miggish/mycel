@@ -1,0 +1,32 @@
+[package]
+name = "mycel-cache"
+publish = false
+description = "HTTP cache of the Mycel edge: freshness rules, keys and a content-addressed store on disk"
+readme = "README.md"
+keywords = ["cache", "http", "cdn"]
+categories = ["caching", "web-programming::http-server"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mycel-api.workspace = true
+
+blake3.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+http.workspace = true
+httpdate.workspace = true
+lru.workspace = true
+postcard.workspace = true
+redb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

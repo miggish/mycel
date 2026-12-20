@@ -1,0 +1,82 @@
+# anasto, the WireGuard mesh daemon of a Mycel edge, as a systemd service.
+# It owns the node's WireGuard key (/var/lib/anasto/private.key, 0600),
+# creates or adopts the interface mycel-mesh (UDP 9535) and sets its peers from
+# what mycel hands over on /run/anasto/anasto.sock (the default of mycel's
+# `[mesh] socket`). Expects the binary in /usr/local/bin, a user `anasto`
+# and mycel's group `mycel` (dist/mycel.service):
+#
+#   useradd --system --no-create-home --shell /usr/sbin/nologin anasto
+#   install -m 0755 anasto-$(uname -m)-linux-musl /usr/local/bin/anasto
+#   echo wireguard > /etc/modules-load.d/wireguard.conf
+#   modprobe wireguard
+#   install -m 0644 anasto.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now anasto
+#
+# The service never loads the wireguard module itself (no CAP_SYS_MODULE);
+# the modules-load.d entry loads it at boot.
+# Stopping or restarting anasto leaves mycel-mesh up with its peers; remove it
+# by hand (`ip link del mycel-mesh`) only when retiring the mesh.
+#
+# The socket is group mycel, mode 0660: only mycel (and root) can hand over
+# peers. mycel works without anasto (no mesh then), so neither unit
+# requires the other.
+
+[Unit]
+Description=Mycel WireGuard mesh (anasto)
+After=network-online.target
+Wants=network-online.target
+Before=mycel.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/anasto --log-format json
+User=anasto
+Group=mycel
+StateDirectory=anasto
+StateDirectoryMode=0700
+RuntimeDirectory=anasto
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+
+# Creating and configuring the interface over netlink.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+# Hardening: anasto needs netlink (rtnetlink and WireGuard's generic netlink)
+# and the unix socket, in the host's network namespace (no PrivateNetwork).
+# The syscalls for that (socket, bind, sendmsg, recvmsg, ...) are all in
+# @system-service; nothing from @privileged is needed: CAP_NET_ADMIN is
+# checked by the kernel on the netlink request, not on a syscall.
+# ProtectKernelTunables works: mycel-mesh's address generation is turned off
+# over netlink (IFLA_INET6_ADDR_GEN_MODE), not through /proc/sys.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+# Group=mycel is only for the socket: mycel's config (may hold the store
+# URL) and state stay out of reach.
+InaccessiblePaths=-/etc/mycel -/var/lib/mycel
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

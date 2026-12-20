@@ -1,0 +1,94 @@
+---
+title: Traffic stats
+description: Requests, cache results, bytes and origin times per site, hostname and tunnel, with daily usage and top lists.
+---
+
+Every edge counts the traffic of each site and tunnel per minute and sends the counts to the
+store. The API answers them as time series, as daily usage and as top lists.
+
+## What is counted
+
+Per site, per configured hostname entry (`*.example.com` for a wildcard, never the visitor's
+`Host`) and per minute:
+
+| Counter | |
+| --- | --- |
+| Requests | By status class (`s2xx` to `s5xx`, `other`) and the edge's own error pages (`edge_errors`); together they add up to `requests` |
+| Cache results | `hit`, `stale`, `revalidated`, `miss`, `uncacheable`, `bypass`, only for sites with the cache on, on edges with the cache on |
+| Bytes | Body bytes to visitors and from the origin |
+| Origin time | Round trips to the origin, as a time histogram |
+
+Per tunnel: requests, bytes to and from the agent, errors (no session, timeouts, failed
+streams) and the most agent sessions at once. The store also keeps the requests answered through
+the [relay](/mycel/self-hosting/remote-edges#relay-between-edges) (column `relayed` of
+`tunnel_stats_minute` and `tunnel_stats_hour`); the API does not answer that count.
+
+ACME challenges and unknown hosts do not count. A request counts once, at the edge the visitor
+reached, relayed or not. Each minute goes to the store a few seconds after it ends. Remote edges
+send it with `PUT /v1/edge/stats` and send it again until it is stored, keeping at most an hour
+of minutes. The store keeps minutes for 48 hours and hours for 90 days.
+
+## Time series
+
+```text
+GET /v1/owners/default/stats?from=<unix s>&to=<unix s>&step=<s>&site=<id>&hostname=*.example.com
+GET /v1/owners/default/tunnels/app/stats?from=…&to=…&step=…
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `to` | End, Unix seconds, exclusive. Default: now |
+| `from` | Start, Unix seconds. Default: an hour before `to` |
+| `step` | Seconds per point, a multiple of 60, at most 1,500 points. Default: one that fits the span |
+| `site`, `hostname` | Repeatable. None means all of the owner's |
+
+A step of whole hours reads the hour buckets. Points start at multiples of `step`: the answer's
+`from` is the query's `from` rounded down to a multiple of `step`. Latencies are in microseconds
+(`p50`, `p90`, `p99`), estimated from the histogram.
+
+## Usage
+
+Body bytes to visitors and requests per site and UTC day. They are summed from the hour buckets
+into `usage_days` every 15 minutes, for the last 4 days (at start, for every day that still has
+hour buckets), and kept for 400 days. A row keeps the owner and site name it was first summed
+with, also after the site is deleted or moved.
+
+`GET /v1/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` (UTC dates, both included, at most 400 days)
+answers them per day and owner, with the split by site. A day is `final` once it ended more than
+2 hours ago. The route needs a token not bound to an owner. The
+[events feed](/mycel/self-hosting/api#events-feed) has a `usage.day_final` event per owner and
+day.
+
+## Top lists
+
+For each site and hostname entry, the edges keep top lists of:
+
+| `dim` | Keys |
+| --- | --- |
+| `path` (default) | Request paths, without the query string, cut to 200 bytes |
+| `status` | Exact statuses; `edge` for the edge's own error pages, `blocked` and `rate_limited` for the `403` and `429` of the site's [access rules](/mycel/sites/access-rules), which also count as `4xx` |
+| `referrer` | Referring hosts; `(none)` without a `Referer` |
+| `agent` | User agent families: `Chrome`, `curl`, `Googlebot`, `Other bot`, … |
+| `protocol` | The visitor's HTTP version, `h1`, `h2` or `h3`. A WebSocket upgrade counts as the HTTP version of its request |
+
+Each entry has the same counts as the time series. An edge counts requests in 16 shards (by
+thread), and each shard keeps the busiest 64 keys per list and minute (a new key replaces the least
+requested one, so a scanner's random paths cannot push out the real ones). The edge merges the
+shards and reports the top 50; hours keep the top 50 of their minutes. The lists are approximate:
+rare keys are left out, and bytes and origin times count only while a key is kept.
+
+```text
+GET /v1/owners/default/stats/top?dim=path&by=uncached&limit=10&from=…&to=…&step=…&site=…&hostname=…
+```
+
+| `by` | Largest first; entries with 0 are left out |
+| --- | --- |
+| `requests` (default) | All requests |
+| `cached` | `hit` + `stale` + `revalidated` |
+| `uncached` | `miss` + `uncacheable` + `bypass` |
+| `errors` | `4xx` + `5xx` + edge errors |
+| `bytes` | Bytes to visitors |
+| `slow` | Origin time p90, for entries with at least 10 origin round trips |
+
+`limit` is 1 to 100, default 10. `from`, `to`, `step`, `site` and `hostname` work as for the time
+series.

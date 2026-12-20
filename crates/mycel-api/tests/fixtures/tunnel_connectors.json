@@ -1,0 +1,59 @@
+{
+  "connectors": [
+    {
+      "connector_id": "6f1c1a52-8a0e-4c5e-9f3b-2d7a4b1e0c11",
+      "agent": {
+        "version": "0.1.0",
+        "hostname": "web-1",
+        "os": "linux",
+        "arch": "x86_64"
+      },
+      "connected_at": 1764064800,
+      "sessions": [
+        {
+          "session_id": "0b8e4c1d-3f2a-4e6b-8c9d-1a2b3c4d5e6f",
+          "pop": "pop-c",
+          "edge_id": null,
+          "remote_addr": "[2001:db8::10]:51234",
+          "connected_at": 1764064800,
+          "conn_index": 0
+        },
+        {
+          "session_id": "7c2d9e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f",
+          "pop": "pop-b",
+          "edge_id": "3a4b5c6d-7e8f-4a0b-9c1d-2e3f4a5b6c7d",
+          "remote_addr": "192.0.2.10:40001",
+          "connected_at": 1764064805,
+          "conn_index": 1
+        }
+      ]
+    },
+    {
+      "connector_id": "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a",
+      "agent": {
+        "version": "0.1.0",
+        "hostname": "build-2",
+        "os": "macos",
+        "arch": "aarch64"
+      },
+      "connected_at": 1764068400,
+      "sessions": [
+        {
+          "session_id": "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b",
+          "pop": "pop-c",
+          "edge_id": null,
+          "remote_addr": "198.51.100.7:60000",
+          "connected_at": 1764068400,
+          "conn_index": 0
+        }
+      ]
+    }
+  ],
+  "edges": {
+    "known": 3,
+    "reporting": 2,
+    "missing": [
+      "pop-a"
+    ]
+  }
+}

@@ -1,0 +1,357 @@
+---
+title: HTTPS
+description: Certificates for your sites from Let's Encrypt or another ACME CA, over HTTP-01 or DNS-01 for wildcards.
+---
+
+The edge serves HTTPS on `https_listen` (default `[::]:443`) for every site that has a
+certificate. A TLS handshake for any other name fails.
+
+## Turn it on
+
+Add an `[acme]` section to the edge's
+[`mycel.toml`](/mycel/self-hosting/install#configuration). Without it, no certificates are
+requested.
+
+```toml title="/etc/mycel/mycel.toml"
+[acme]
+directory = "letsencrypt"
+contact = ["mailto:ops@example.com"]
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `directory` | `letsencrypt` | `letsencrypt`, `letsencrypt-staging` or the directory URL of another ACME CA |
+| `contact` | none | Contact URLs for the ACME account |
+| `renew_before_days` | `30` | Renew this many days before expiry, at most. Short-lived certificates renew when a third of their lifetime is left |
+| `directory_ca` | system roots | PEM file with the CA of the directory's HTTPS certificate, for a test CA like Pebble |
+| `zone_certs` | `false` | One certificate per zone; see [Zone certificates](#zone-certificates) |
+| `[acme.dns01]` | none | DNS-01 for wildcard names; see [Wildcard names](#wildcard-names-dns-01) |
+
+<Callout type="tip" title="Start with staging">
+  Let's Encrypt has strict rate limits. Use `letsencrypt-staging` until your DNS and ports are
+  right, then switch to `letsencrypt`.
+</Callout>
+
+## How certificates are issued
+
+Once a minute, and on every change to a site, the issuer looks at all sites. A site gets a
+certificate for its hostnames when it has none, gained a hostname, or its certificate is due
+for renewal.
+
+1. **Probe.** Before ordering, the issuer fetches a probe through each hostname over plain
+   HTTP, like the CA would. Hostnames that don't reach an edge, because DNS is not pointed
+   yet for example, are left out and checked again every 10 minutes. They never cause a
+   failed order at the CA.
+2. **Order.** The issuer orders a certificate for the hostnames that passed and answers the
+   CA's HTTP-01 challenge on port 80.
+3. **Serve.** The certificate is stored, and the edge serves it right away.
+
+Failed orders back off: 5 minutes, doubling, at most one day. Challenges, ACME accounts and
+certificates live in the store, so they survive restarts and every edge answers
+`/.well-known/acme-challenge/` and serves the certificates.
+
+With [remote edges](/mycel/self-hosting/remote-edges), the issuer runs only on the API node.
+Before the CA validates, it waits up to 15 seconds until every edge seen in the last 2 minutes
+has the challenge.
+
+Wildcard hostnames (`*.example.com`) need the DNS-01 challenge. Without `[acme.dns01]` in
+`mycel.toml` they are left out.
+
+<Callout type="note" title="Port 80 must stay open">
+  HTTP-01 challenges arrive on `http_listen`. Keep port 80 reachable even if your sites are
+  only used over HTTPS. A site can redirect HTTP to HTTPS (see below); challenges are still
+  answered over HTTP.
+</Callout>
+
+## Check and renew
+
+```bash
+mycel cert list          # hostnames covered, expiry, last problem
+mycel cert renew blog    # try again now, after fixing DNS for example
+```
+
+## Wildcard names (DNS-01)
+
+`*.example.com` needs the ACME DNS-01 challenge: a TXT record at `_acme-challenge.example.com`.
+Mycel never gets credentials for its users' zones. Instead it writes the records into one zone
+of its own, with dynamic DNS updates (RFC 2136) signed with a TSIG key (RFC 8945). Whoever runs
+the DNS of `example.com` creates one CNAME, once:
+
+```text
+_acme-challenge.example.com. CNAME a379a6f6eeafb9a55e378c118034e275.acme.example.net.
+```
+
+```toml title="/etc/mycel/mycel.toml"
+[acme.dns01]
+server = "ns1.example.net:53"                   # the zone's primary, takes the updates
+zone = "acme.example.net"
+tsig_key = "mycel-acme"
+tsig_algorithm = "hmac-sha256"                  # or hmac-sha384, hmac-sha512
+tsig_secret_file = "/etc/mycel/acme-tsig.key"   # base64 secret only, owner mycel, mode 0600
+# resolver = "192.0.2.53:53"
+# nameservers = ["192.0.2.1:53"]
+# propagation_timeout = 120
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `server` | required | `host:port` of the zone's primary server, which takes the updates |
+| `zone` | required | The zone the challenge records go into |
+| `tsig_key` | required | Name of the TSIG key |
+| `tsig_algorithm` | `hmac-sha256` | `hmac-sha256`, `hmac-sha384` or `hmac-sha512` |
+| `tsig_secret_file` | required | File with the base64 secret; see below |
+| `resolver` | `/etc/resolv.conf` | Resolver for the checks |
+| `nameservers` | the zone's NS records | Servers that must have the records before the CA looks |
+| `propagation_timeout` | `120` | Seconds to wait for them; then the CA is asked anyway |
+
+The CNAME's label is the first 32 hex digits of the SHA-256 of the name under the `*.`, in
+lowercase and without a trailing dot:
+
+```bash
+printf %s example.com | sha256sum | cut -c1-32
+```
+
+The API shows the CNAMEs a site needs as `dns01` on the site and on its certificate status (left
+out without `[acme.dns01]` or wildcards); `mycel site show` and `mycel cert list` print them.
+`GET /v1/info` returns the zone as `acme.challenge_zone`, so a client can build the target
+without copying the configuration.
+
+Before ordering, the issuer checks the CNAME through the resolver. While it is missing, the
+wildcard stays out (no failure is counted, it is checked again every 10 minutes) and
+`example.com` itself goes over HTTP-01. Once it is there, `example.com` and `*.example.com` are
+ordered together over DNS-01 (two TXT values at one name), names the wildcard covers
+(`www.example.com`) are left out of that order, and the records are removed after validation.
+
+With BIND, for example:
+
+```text
+key "mycel-acme" { algorithm hmac-sha256; secret "<base64 secret>"; };
+zone "acme.example.net" {
+    type primary; file "acme.example.net.zone";
+    update-policy { grant mycel-acme zonesub TXT; };
+};
+```
+
+`tsig-keygen -a hmac-sha256 mycel-acme` prints such a `key` clause. `tsig_secret_file` holds
+only the base64 value of its `secret`, not the whole clause. mycel reads the file as the
+`mycel` user and refuses it unless only its owner has access:
+
+```bash
+sudo install -o mycel -g mycel -m 0600 acme-tsig.key /etc/mycel/acme-tsig.key
+```
+
+<Callout type="note" title="On miggi">
+  The dashboard creates the `_acme-challenge` CNAME a wildcard needs in your zone.
+</Callout>
+
+## Zone certificates
+
+Instead of one certificate per site, a zone can have one for `Z` and `*.Z` (over DNS-01). It
+serves every site of the zone's owner whose names are `Z` or one label under it. A new site
+there has HTTPS at once, and the CA sees one order per zone instead of one per site. It is off
+by default:
+
+```toml title="/etc/mycel/mycel.toml"
+[acme]
+zone_certs = true          # needs [acme.dns01]
+```
+
+Mycel does not guess zones from site names: the DNS operator reports them with their owner,
+with `PUT /v1/zones/{zone}`. A zone another owner has is a conflict until it is deleted, with
+`DELETE /v1/zones/{zone}` or, checked against the owner, `DELETE /v1/owners/{owner}/zones/{zone}`.
+These routes need a token not bound to an owner, since zones come from the DNS side. Each zone
+has a switch of its own: `PATCH /v1/owners/{owner}/zones/{zone}` with `{"enabled": false}`. A
+name belongs to the closest zone that holds it, so a subzone of another owner gets its own pair
+and never the parent's. Names two labels down (`a.b.example.com`) and names in other owners'
+zones keep certificates of their own.
+
+The issuer looks at the zones before the sites. A zone that is on and serves at least one
+site's name gets its certificate once `_acme-challenge.Z` is a CNAME to
+`<label of Z>.<challenge zone>`; the API shows it as `dns01` on the zone. Until then the zone
+waits, and no failure is counted. The zone's certificate renews like a site's, or as soon as it
+stops being live if that comes first.
+
+Sites order nothing of their own for the names a **live** zone certificate covers. A site
+certificate that covers only such names is not renewed; until it expires, the edge serves
+whichever of the two lasts longer. A zone certificate stops being live when a sixth of its
+lifetime is left, so if the zone's renewal keeps failing, the sites order their own again in
+time. With `zone_certs` off, or the zone off, sites get certificates of their own, and a zone
+certificate still serves until it runs out.
+
+`GET /v1/zones` shows each zone's certificate. The certificate status
+(`GET /v1/owners/{owner}/certs`, `mycel cert list`) names, per site name, the zone whose
+certificate serves it (`zone_served`: hostname, zone, expiry of that certificate):
+
+- Without `fallback`: the zone's live certificate covers the name and `zone_certs` is on at the
+  issuer, so the site orders nothing for it.
+- With `"fallback": true`, the edges serve the zone's unexpired certificate for the name only
+  because the site has no unexpired certificate of its own that covers it: the zone is off,
+  the certificate is renewing, `zone_certs` is off at the issuer, or, with `"retired": true`,
+  the zone was deleted. The site orders its own, and the entry goes once that is there.
+
+The status and the edges' choice of certificate (SNI) follow the same rule, and name only
+certificates that load. The issuer notes its `zone_certs` in the store on each pass. An API
+node without `[acme]` follows that note (off until an issuer ran); one with `[acme]` runs the
+issuer and follows its own setting.
+
+A deleted zone's certificate is retired, not dropped. Until it expires, the edges still serve
+it to the old owner's sites whose names it served, as long as such a site has no unexpired
+certificate of its own and no zone's certificate serves the name. The sites still order their
+own certificates at once and switch to them without a TLS gap. Another owner's sites never get
+it, even when the zone comes back under them. The issuer drops expired retired certificates.
+
+## Redirect HTTP to HTTPS
+
+A site can send plain HTTP visitors to HTTPS. It is off by default.
+
+```bash
+mycel site update blog --https-redirect on
+```
+
+In the API it is `https_redirect`. A site managed by its `mycel.jsonc` is changed in that file:
+see [Site settings in mycel.jsonc](/mycel/sites/pages#site-settings-in-myceljsonc).
+
+The edge answers HTTP with `301` (`GET`, `HEAD`) or `308` (other methods, which keeps method and
+body) to the same host and path. It redirects only names its certificate covers, so a site
+without a certificate yet, or a name added since the last certificate, is still served over
+HTTP. The redirect goes to the first `https_listen` port. ACME challenges are always answered
+over HTTP.
+
+<Callout type="note" title="On miggi">
+  Use the **HTTPS redirect** toggle in the site's **Settings**, or
+  `miggi sites update blog --https-redirect` (`--no-https-redirect` turns it off).
+</Callout>
+
+A site's [canonical hostname](/mycel/sites/sites-and-tunnels#canonical-hostname) makes its other
+exact names redirect there, path and query kept.
+
+## HTTP/3
+
+Visitors can use HTTP/3 (HTTP over QUIC) next to HTTP/1.1 and HTTP/2. A site has it on by
+default, as soon as the edge has HTTP/3 on. HTTP/3 is off on an edge until you set `[http3]`,
+and it needs its own UDP addresses: see [HTTP/3](/mycel/self-hosting/install#http3). To opt a
+site out:
+
+```bash
+mycel site update blog --http3 off
+```
+
+In the API it is `http3` (boolean, default `true`).
+
+HTTPS responses of a site with HTTP/3 on carry `Alt-Svc: h3=":443"; ma=86400` (the port of the
+first HTTP/3 listener), which tells browsers to use HTTP/3 from their next request. They carry
+it when they came in on an address HTTP/3 also listens on with that port. The origin's own
+`Alt-Svc` is always dropped, on every response and also where HTTP/3 is off: it would point
+browsers past the edge. A site with HTTP/3 off still answers an HTTP/3 request, with
+`Alt-Svc: clear`, and does not advertise it again.
+
+WebSockets do not go over HTTP/3 (nor HTTP/2): browsers open them over HTTP/1.1, see
+[WebSockets](/mycel/sites/sites-and-tunnels#websockets).
+
+<Callout type="tip" title="First visit">
+  Browsers learn about HTTP/3 from `Alt-Svc`, so the first visit uses HTTP/2. An `HTTPS` DNS
+  record on the site's name lets them try HTTP/3 right away: `1 . alpn="h3,h2"`. Add it next to
+  your ALIAS (or ANAME) record, or on the name your CNAME points to.
+</Callout>
+
+<Callout type="note" title="On miggi">
+  Use the **HTTP/3** toggle in the site's **Settings**, or `miggi sites update blog --no-http3`.
+
+  The `HTTPS` record is part of the DNS miggi manages for your site. A hostname pointed at the
+  site with a CNAME needs nothing: the CNAME passes it on. A name that miggi points with an
+  ALIAS (a zone's apex, or a name that holds other records, see
+  [DNS for your site](/mycel/sites/sites-and-tunnels#dns-for-your-site)) gets its own `HTTPS`
+  record `1 . alpn="h3,h2"`, written next to the ALIAS and removed with it. If the name already
+  has that exact record, miggi takes it over instead of adding a second one. A different
+  `HTTPS` record of yours is left as it is, and the answer of the site change lists it in
+  `dns.notes`. The record is the same for a site with HTTP/3 off: browsers try HTTP/3 once,
+  get `Alt-Svc: clear` and stay on HTTP/2. When you **Replace** the records of a name in the
+  hostname editor, the ALIAS and its `HTTPS` record are written together.
+</Callout>
+
+## HSTS
+
+HSTS tells browsers to use only HTTPS for a site. It is off by default. When on, the edge adds
+`Strict-Transport-Security` to HTTPS responses:
+
+```bash
+mycel site update blog --hsts on                          # max-age=15552000 (180 days)
+mycel site update blog --hsts-max-age 31536000 --hsts-include-subdomains
+mycel site update blog --hsts off
+```
+
+| Option | Default | Header part |
+| --- | --- | --- |
+| `max_age` | `15552000` | `max-age=<seconds>` |
+| `include_subdomains` | `false` | `includeSubDomains` |
+| `preload` | `false` | `preload` |
+
+In the API, `hsts` is an object (`{"max_age": 31536000, "include_subdomains": true}`) or absent
+for off. In a `PATCH`, an object replaces the whole setting and `"hsts": null` turns it off. The
+`--hsts-max-age`, `--hsts-include-subdomains` and `--hsts-preload` flags turn HSTS on, and
+on `update` any HSTS flag replaces the whole setting.
+
+`preload` needs `include_subdomains` and a `max_age` of at least `31536000` (one year). The API
+answers `400` otherwise.
+
+Over HTTPS and HTTP/3, Mycel's header replaces the origin's, and with HSTS off the origin's
+`Strict-Transport-Security` passes through unchanged. Over plain HTTP, Mycel adds none and an
+origin's header passes as it is; browsers ignore HSTS there.
+
+<Callout type="note" title="On miggi">
+  The site's **Settings** has an **HSTS** section, and the `miggi` CLI takes the same flags:
+  `miggi sites update blog --hsts-max-age 31536000 --hsts-include-subdomains --hsts-preload`.
+</Callout>
+
+<Callout type="warning" title="Browsers remember HSTS">
+  A browser keeps the rule for `max_age` after it saw the header. Turning HSTS off does not undo
+  it for visitors who already saw it: for them, the site stays HTTPS-only, and it breaks if
+  HTTPS does. The way out is to set `max_age` to `0` and keep serving it until your visitors have
+  come back. Check that every name of the site, and with `includeSubDomains` every subdomain,
+  works over HTTPS before you turn it on. Start with a short `max_age`.
+
+  Preload lists ship inside browsers and are very hard to leave. Only use `preload` if you mean
+  to submit the domain to the preload list.
+</Callout>
+
+## Listeners
+
+`http_listen`, `https_listen` and `tunnel_listen` take one `addr:port` or a list; see
+[Several addresses](/mycel/self-hosting/install#several-addresses). The TCP listeners that run
+on the node's role (`http_listen`, `https_listen` and `[api] listen`) must not overlap: the same
+address and port, or a wildcard against any address of its family on that port, refuses the
+config. HTTP/3 and the tunnel listener are both UDP and must not share a port either; see
+[HTTP/3](/mycel/self-hosting/install#http3).
+
+`mycel check` warns about every wildcard listener (`[::]`, `0.0.0.0`): fine for local use, but on
+a host with other services, list the addresses. It fails when an explicit address is not on this
+host (`address 192.0.2.1 is not on this host`): it binds the address with port 0 and drops the
+socket. The tunnel listener is only checked once the node has a server certificate.
+
+## HTTPS to your origin
+
+This page is about visitors reaching the edge. The edge can also fetch from your origin over
+HTTPS: set the site's origin to `https://origin.example.com`. See
+[Origins](/mycel/sites/sites-and-tunnels#origins).
+
+By default the edge checks the origin's certificate. It must chain to a public CA and be valid
+for the origin's host name, which the edge sends as SNI. A Let's Encrypt certificate on the
+origin works. If it does not, visitors see:
+
+| Status | Meaning | Check |
+| --- | --- | --- |
+| `525` | `Origin TLS handshake failed` | The port speaks TLS, and the origin supports TLS 1.2 or 1.3 |
+| `526` | `Origin certificate invalid` | The certificate is not expired, is valid for the host name and comes from a public CA |
+
+If the certificate is for another name than the origin's host, set a
+[certificate name](/mycel/sites/sites-and-tunnels#certificate-name) on the site. For an origin
+with a self-signed certificate, see [Origin TLS](/mycel/self-hosting/api#origin-tls).
+
+With owner hints on, the error page says which of these it was. A server on a private network
+needs no certificate if it connects through a [tunnel](/mycel/hypha), which is encrypted
+already.
+
+## Testing
+
+From a checkout of the repository, `just test-acme` runs the whole flow against Pebble, Let's
+Encrypt's test CA, in Docker: wildcards and zone certificates over DNS-01 included.

@@ -1,0 +1,406 @@
+---
+title: Sites and tunnels
+description: Which hostnames the edge serves, where it fetches them from, and what visitors see when that fails.
+---
+
+The `mycel` CLI talks to the running edge over its API socket. Without a running edge it works
+on the store directly. Names and IDs both work wherever a site or tunnel is expected
+(`mycel site show blog`). Add `--json` to get the API's JSON instead of text.
+
+## Sites
+
+A site is a set of hostnames and at most one origin, plus up to 4
+[fallback origins](/mycel/sites/failover#fallback-origins). A site without an origin serves only
+the files you deploy to it ([Pages](/mycel/sites/pages#sites-without-an-origin)). Every site
+belongs to an owner (`default` unless you pick one); see [Owners](#owners).
+
+The examples on these pages are written as `mycel …`. On an installed edge, run them as the
+`mycel` user, never as root ([The CLI on an installed
+edge](/mycel/self-hosting/install#the-cli-on-an-installed-edge)).
+
+```bash
+# A server the edge reaches itself
+mycel site create blog \
+  --hostname blog.example.com --hostname www.blog.example.com \
+  --origin http://origin.example.com:8080
+
+# A server over HTTPS
+mycel site create shop --hostname shop.example.com --origin https://origin.example.com
+
+# Through a tunnel: `tunnel:app` is the tunnel from `mycel tunnel create app` (see Tunnels)
+mycel site create app-preview --hostname '*.app.example.com' --origin tunnel:app
+
+# No origin: only files you deploy (Pages)
+mycel site create docs --hostname docs.example.com
+
+mycel site list
+mycel site show blog
+mycel site update blog --origin http://origin2.example.com:8080
+mycel site delete blog
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--hostname` | Repeatable. `*.example.com` matches one label in front of `example.com`; an exact name wins over a wildcard. On `update` it replaces all hostnames |
+| `--origin` | `tunnel:<name>`, `http://host[:port]` or `https://host[:port]`; see [Origins](#origins). Left out: no origin, the site serves its [Pages](/mycel/sites/pages) files only. `update --no-origin` removes it |
+| `--fallback-origin` | Repeatable, up to 4: origins tried in order when the origin fails. On `update` it replaces the list, `--no-fallback-origins` clears it; see [Failover](/mycel/sites/failover) |
+| `--origin-verify`, `--origin-server-name` | How the edge checks an `https://` origin; see [Certificate name](#certificate-name) |
+| `--canonical-hostname` | One of the exact hostnames; the others redirect there. See [Canonical hostname](#canonical-hostname) |
+| `--owner-hints` | `on`, `off` or `default` (the edge's `owner_hints`); see [Error pages](#error-pages) |
+| `--cache` | `on` (default) or `off`; see [Cache](/mycel/sites/cache) for rules and purges |
+| `--https-redirect` | `on` or `off` (default); see [HTTPS](/mycel/sites/https#redirect-http-to-https) |
+| `--http3` | `on` (default) or `off`; see [HTTP/3](/mycel/sites/https#http3) |
+| `--hsts` | `on` or `off` (default). `--hsts-max-age`, `--hsts-include-subdomains` and `--hsts-preload` set the details; see [HSTS](/mycel/sites/https#hsts) |
+
+Site names are unique per owner; a hostname can belong to only one site across all owners.
+`update` leaves options you don't give unchanged, and `--name` renames the site.
+
+The edge picks the site by the request's host: the `Host` header, or the host of a full URL in
+the request line, which wins over `Host` (for HTTP/2 and HTTP/3, `:authority`). The origin gets
+that host as `Host`.
+
+A site can also be described by its project's `mycel.jsonc` and set by `mycel deploy`, which
+creates it when it is missing. Such a site refuses `mycel site update` and the rule and route
+commands until `mycel site unlink <site>`; see
+[Site settings in mycel.jsonc](/mycel/sites/pages#site-settings-in-myceljsonc).
+
+<Callout type="note" title="On miggi">
+  Sites belong to your account, not to a domain. In the dashboard, a domain's **Sites** tab
+  lists the sites with a hostname in it, and **Add site** there creates one. A site's hostnames
+  can come from any of your account's domains, so one site can serve `example.com` and
+  `shop.example.net`. Each new hostname must be in one of your domains; one the site already
+  has stays even after its domain is removed. Hostnames in the zone the edges themselves use
+  are refused.
+
+  ```bash
+  miggi sites create web --hostname example.com --hostname www.example.com
+  miggi sites list --zone example.com     # only sites with a hostname in this domain
+  miggi sites show web
+  ```
+
+  In the dashboard, hostnames are rows. Each row has a subdomain field and a domain picker with
+  your account's domains. Leave the subdomain empty for the domain itself, or write `*` or
+  `*.shop` for a wildcard. **Add hostname** adds a row, the remove button next to a row drops
+  it. A new site starts with the domain and `www`. Under each row, the dashboard shows what
+  will happen in DNS (see [DNS for your site](#dns-for-your-site)). A site managed by its
+  `mycel.jsonc` shows its hostname rows read-only.
+
+  An API token limited to zones can use a site only when every hostname of it is in those
+  zones. A site with no hostname in them answers `404`, a site that also has hostnames in other
+  zones `403`. A site can move to another account, alone or with its zone: see
+  [Move zones and sites to another account](/miggidns/moving-zones).
+</Callout>
+
+### DNS for your site
+
+Mycel does not write DNS records. Point each hostname at the edges: A and AAAA records with
+the edges' addresses, or a CNAME to a name that has them. At the zone apex a CNAME is not
+allowed; use the DNS provider's ALIAS, ANAME or CNAME flattening, or A and AAAA records. The
+API node can tell clients where to point:
+[Public addresses](/mycel/self-hosting/api#public-addresses).
+
+<Callout type="note" title="On miggi">
+  Each hostname of a site points at Mycel with one CNAME to `<site-id>.mycel.miggi.sh`. At the
+  domain itself (the zone apex), and on a name that also has other records such as TXT or MX,
+  miggi creates an ALIAS instead, because a CNAME cannot share a name. You never copy edge
+  addresses.
+
+  The dashboard lists these records in the domain's DNS records as Type **Tunnel** (the site's
+  origin is a tunnel, linked to the tunnel) or **Site** (an `http://` or `https://` origin, or
+  none for a Pages-only site, linked to the site), with the status **Through Mycel**. They are
+  read-only: change the site instead.
+
+  - **What a row says.** While you edit the hostnames, each row shows what will happen: "Will
+    create" a CNAME (or ALIAS and `HTTPS` record) to the site's target, "Points at this site"
+    when it already does, or that another site of your account uses the name. A wildcard row
+    also tells you about names below it that have records of their own: they keep answering
+    for themselves.
+  - **Conflicts.** A CNAME or ALIAS that points elsewhere, or an A or AAAA record that is not
+    from miggi, is never overwritten unless you say so. The row lists those records and you
+    choose:
+    - Keep them. Nothing is written at that name, and the save reports it as a conflict. If
+      you delete the old records by hand later, click **Check DNS records** in the site's
+      **Settings**.
+    - **Replace.** miggi removes those records and writes the site's record instead. A copy of
+      the removed records is kept.
+    - **Use as origin**, while the site has no origin yet. A CNAME or ALIAS target becomes
+      `https://target`, an AAAA address `http://[address]`, an A address `http://address`;
+      switch it to `https://` in the origin field if the server speaks TLS. With both an A and
+      an AAAA record, the IPv6 address is used by default and you can pick the IPv4 one
+      instead. A site has one origin and no IPv4 fallback. Private addresses cannot be an
+      origin: use a [tunnel](#tunnels).
+  - **Restore.** Remove a hostname whose records were replaced from the site in **Settings**,
+    or delete the site, and the dashboard offers to put the original records back. The
+    checkbox is on by default. If you leave it off, the copy is kept.
+  - **Domain at another DNS provider.** The dashboard shows "Point `<hostname>` to `<target>`
+    (CNAME)" with a copy button. Create that CNAME at your provider. At the domain itself, use
+    the provider's ALIAS, ANAME or CNAME flattening if it has one.
+
+  With the `miggi` CLI there are no rows to click. A conflict stays a reported conflict, unless
+  you list the hostname in `--replace-records` on `miggi sites create` or `miggi sites update`,
+  or on `miggi deploy` and `miggi pages deploy`. Each name must be one of the site's hostnames.
+  `mycel.jsonc` has no key for it. Replacing needs an API token with `records:write` besides
+  `sites:write`.
+
+  ```bash
+  miggi sites update web --replace-records example.com,www.example.com
+  miggi deploy --replace-records example.com
+  ```
+</Callout>
+
+<Callout type="warning" title="On miggi: domain not at miggiDNS">
+  miggi writes a site's DNS records into the domain's zone even when the domain's nameservers
+  do not point at miggiDNS yet. Nobody resolves those records until they do. The hostname row
+  warns about it while you edit, the answer of a create or update lists such domains as
+  `dns.undelegated`, the CLI prints a warning, and the dashboard shows one with the DNS changes
+  after you save. Change the nameservers at your registrar, or create the CNAME at your DNS
+  provider as described above.
+</Callout>
+
+### Canonical hostname
+
+A site that answers on `example.com` and `www.example.com` can send one to the other. Set one
+of its hostnames as the canonical hostname, and requests for its other names are redirected
+there:
+
+```bash
+mycel site update web --canonical-hostname example.com    # www.example.com -> example.com
+mycel site update web --canonical-hostname ""             # every name serves again
+```
+
+| Request | Answer |
+| --- | --- |
+| `GET https://www.example.com/docs?page=2` | `301` to `https://example.com/docs?page=2` |
+| `POST https://www.example.com/api/login` | `308` (method and body kept) to `https://example.com/api/login` |
+| `GET http://www.example.com/` | `301` to `http://example.com/`, or straight to `https://example.com/` when the site [redirects HTTP to HTTPS](/mycel/sites/https) |
+| `GET https://example.com/` | Served |
+| `GET https://pr-1.preview.example.com/` (a wildcard name) | Served |
+
+The redirect comes before routes, [Pages](/mycel/sites/pages) and the
+[cache](/mycel/sites/cache), so every path redirects. Certificate challenges are still answered
+on every name, so the certificate keeps renewing for the names that redirect. The canonical
+hostname must be one of the site's exact names: a change that removes it from the hostnames is
+refused until you pick another one or remove it. Redirects of single paths are set with
+[`redirects`](/mycel/sites/pages#redirects-and-rewrites).
+
+<Callout type="note" title="On miggi">
+  Pick it on the site's **Redirects** page (**Canonical hostname**), or use
+  `miggi sites update <site> --canonical-hostname example.com`.
+</Callout>
+
+### Origins
+
+An origin is one of:
+
+| Origin | Meaning |
+| --- | --- |
+| `tunnel:<name>` | Through a [tunnel](#tunnels) to a [hypha](/mycel/hypha) agent |
+| `http://host[:port]` | Plain HTTP, port 80 by default |
+| `https://host[:port]` | HTTP over TLS, port 443 by default |
+
+An origin has no path. Use a host name such as `https://origin.example.com`.
+
+For `https://` origins the edge checks the origin's certificate by default. It must chain to a
+public CA such as Let's Encrypt and be valid for the host name of the origin, which the edge
+sends as SNI. An IP address only works if the certificate covers that IP, or with a
+[certificate name](#certificate-name). The visitor's `Host` header still goes to the origin
+unchanged.
+
+Which addresses the edge may connect to is set on the edge, in `[origins]`: by default it
+connects to private addresses too, so a single machine can proxy to services on localhost or
+the LAN. On edges that serve other people's sites, turn that off with
+`allow_private = false`; see [Origins](/mycel/self-hosting/install#origins). A refused address
+shows as `502` `Origin address not allowed`. For a service on a private network the edge
+cannot reach, use a [tunnel](#tunnels): it is encrypted end to end and needs no open port.
+
+<Callout type="note" title="On miggi">
+  The edge always checks the certificate of an `https://` origin: there is no option to skip
+  the check. Origins at private or internal addresses are refused: loopback, `10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, link-local, `fc00::/7`, documentation
+  ranges and similar. The API answers `400` for an IP address like that. If a host name only
+  resolves to such addresses, the edge refuses to connect and visitors see a `502`.
+</Callout>
+
+### Certificate name
+
+By default the edge sends the origin's host name as SNI and checks the certificate against it.
+To use another name, set `origin_tls.server_name` on the site. Use it when the origin is an IP
+address, such as your server's public IPv4, or when its certificate is for another name, for
+example the site's own `www.example.com`.
+
+```json
+{
+  "origin": "https://origin.example.com",
+  "origin_tls": { "server_name": "www.example.com" }
+}
+```
+
+```bash
+mycel site update shop --origin-server-name www.example.com
+mycel site update shop --origin-server-name ""    # back to the origin's host
+```
+
+`server_name` is a DNS name or an IP address, no wildcard. It applies to every `https://`
+origin of the site, fallback origins included. A site with no `https://` origin left drops
+`origin_tls`.
+`origin_tls.verify = "none"` (`--origin-verify none`) accepts any certificate, for an origin
+with a self-signed one: see [Origin TLS](/mycel/self-hosting/api#origin-tls). `mycel site show`
+shows both settings.
+
+In a `PATCH`, `origin_tls` replaces the whole object, and `{}` resets it. A `PATCH` that
+leaves `origin_tls` out keeps it, even when it changes `origin`.
+
+<Callout type="note" title="On miggi">
+  In the dashboard the field is "Certificate name (SNI)", under the address of an `https://`
+  origin. `server_name` must be a DNS name: no IP address. The certificate is always checked
+  against public CAs: `"verify": "public"` is accepted, any other value is a `400`. A `PATCH`
+  that changes `origin` without `origin_tls` also resets `server_name`, because the old name
+  usually belongs to the old origin. Send both to keep or set it.
+</Callout>
+
+### What the origin receives
+
+The origin gets the host the edge picked the site by as `Host` ([Sites](#sites)): the visitor's
+`Host`, or the host of a full URL in the request line. The edge adds:
+
+| Header | Value |
+| --- | --- |
+| `X-Forwarded-For` | The visitor's address |
+| `X-Forwarded-Proto` | `http` or `https`, always set by the edge; a visitor's own value is replaced |
+| `x-mycel-id` | Request ID, also in the edge log |
+
+Every response to the visitor carries `x-mycel-pop` (the edge's `pop`), and every one but the
+answer to an ACME challenge carries `x-mycel-id`. With the cache on, `x-mycel-cache` says whether
+the response came from the cache ([values](/mycel/sites/cache#what-is-stored)).
+
+### Header rules
+
+Header rules set (replacing the origin's) or remove response headers by path. Every matching
+rule applies, in order, so a later rule overrides an earlier one. The edge applies them when it
+answers, from the cache or not, so a change needs no purge.
+
+```bash
+mycel site header-rule add web '/*.txt' --set 'X-Robots-Tag: noindex'
+mycel site header-rule add web '/assets/*' \
+  --set 'Cache-Control: public, max-age=31536000, immutable'
+mycel site header-rule add web '*' --remove 'X-Powered-By'
+mycel site header-rule list web
+mycel site header-rule remove web 2
+```
+
+`--set` and `--remove` are repeatable, and `--position N` inserts the rule at that place
+instead of the end. In the API and in `mycel.jsonc` the list is `header_rules`.
+
+## WebSockets
+
+WebSockets work through the edge to an `http://` or `https://` origin and through a tunnel. A
+handshake (an HTTP/1.1 `GET` with `Connection: upgrade` and `Upgrade: websocket`) goes to the
+origin with both fields. After the origin answers `101`, the edge passes the bytes both ways
+until both sides have closed or one fails. A side that closes is closed toward the other too,
+which then has at most 30 seconds without bytes before the edge closes it. The site's header
+rules apply to the `101`, and so do its [access rules](/mycel/sites/access-rules) and the check
+of the origin address.
+
+| | |
+| --- | --- |
+| Idle timeout | 10 minutes without bytes either way, then the connection is closed. A visitor that stops reading counts as idle |
+| Limit | 1,000 WebSockets per site on each edge; more get a `503` |
+| Cache | A handshake is never cached (`BYPASS`) |
+| Body | A handshake that announces a body (`Content-Length` other than 0, or `Transfer-Encoding`) gets a `400` |
+
+Both limits are set per edge in [`[websockets]`](/mycel/self-hosting/install#websockets). The
+response timeout applies up to the `101`; after it, the visitor's side and then the origin's
+each have the response timeout again to switch, else the connection is closed. A site with only
+[Pages](/mycel/sites/pages) files can upgrade only the paths its routes send to the origin. The
+bytes count in the [stats](/mycel/sites/stats) like a response body, and through a tunnel as
+the tunnel's bytes.
+
+Some things do not work:
+
+- **HTTP/2 and HTTP/3.** The edge does not offer WebSockets over them (no extended CONNECT). A
+  request like that is answered as a plain request. Browsers open their WebSockets over
+  HTTP/1.1 on their own.
+- **Agents on other edges.** The agent must be connected to the edge the visitor reached. The
+  [relay](/mycel/self-hosting/remote-edges#relay-between-edges) between edges does not pass
+  WebSockets: the visitor gets a `502` `WebSockets need the agent on this edge`. hypha connects
+  to every edge, so this only happens with a fixed list of edges or while an agent reconnects.
+
+With [fallback origins](/mycel/sites/failover) a handshake moves on to the next origin like a
+`GET`, until an origin has switched protocols.
+
+## Tunnels
+
+```bash
+mycel tunnel create app --hostname app.example.com   # tunnel + site, prints `hypha enroll hypha1_…`
+mycel tunnel list
+mycel tunnel show app
+mycel tunnel token app            # a new one-time enrollment token
+mycel tunnel rename app web       # its sites follow
+mycel tunnel disable app          # refuse its agents
+mycel tunnel enable app
+mycel tunnel delete app           # not while a site uses it, also as a fallback origin
+```
+
+A tunnel can have several agents, for example one per origin server. Each enrolls with its own
+token. `mycel tunnel list` shows how many agent connections a tunnel has, counted across all
+[remote edges](/mycel/self-hosting/remote-edges). See [hypha](/mycel/hypha) for the agent side.
+`mycel tunnel show` lists the connected agents with the newest expiry the edges report for the
+client certificates of their connections, and warns for an agent when that is within 30 days.
+hypha renews from then on, within an hour, and moves its connections to the new certificate; a
+warning that stays means that fails, and hypha logs why (see
+[Certificate renewal](/mycel/hypha#certificate-renewal)).
+With several agents, requests move to another agent when one fails or its service is unhealthy:
+see [Failover](/mycel/sites/failover#tunnels-with-several-agents).
+
+Without `mycel ca init` on the edge, tunnels are off and tunnel sites show `Origin not connected`.
+`mycel tunnel move app --to <owner>` hands a tunnel and the sites that use it to another owner:
+see [Moving to another owner](/mycel/self-hosting/api#moving-to-another-owner).
+
+## Error pages
+
+When the edge cannot answer from the origin, it serves an error page: HTML for browsers, plain
+text for everything else. Each page shows the request ID, host, path, edge and time. The request
+ID is also in the edge log.
+
+| Status | When |
+| --- | --- |
+| `403` | The site's [access rules](/mycel/sites/access-rules) block the request (`Access denied`) |
+| `408` | The visitor's request came in too slowly, not the origin (`Request timed out`) |
+| `421` | No site has this hostname (`Site not found on this edge`) |
+| `429` | A rate limit of the site's access rules was exceeded (`Too many requests`) |
+| `502` | The tunnel has no connected agent (`Origin not connected`), the origin cannot be reached (`Origin unreachable`), or the origin's address is not allowed (`Origin address not allowed`); a WebSocket through a tunnel whose agent is on another edge |
+| `503` | Too many [WebSockets](#websockets) on the site; or `Site paused`: the site's owner is [paused](/mycel/self-hosting/api#owner-state) |
+| `504` | The origin did not send a response head within `response_timeout` (`Origin timed out`) |
+| `525` | `Origin TLS handshake failed`: the origin's port does not speak TLS, or there is no common TLS version |
+| `526` | `Origin certificate invalid`: expired, issued for another name, or self-signed or from an unknown CA |
+
+With [fallback origins](/mycel/sites/failover), the page is the last origin's failure.
+
+The header of the page shows the operator's name (`operator` in `mycel.toml`, default `Mycel`),
+and `help_url` adds a "Get help" link next to the request ID; see
+[Branding](/mycel/self-hosting/install#branding).
+
+With `owner_hints` on, the page also tells the site's owner what to check (the command to run,
+the config key): `Nothing deployed yet` names `mycel deploy`, `Deploying` names
+`mycel pages versions <site>`. Without them the page has only what a visitor needs. Turn them
+off in `mycel.toml` on edges that serve other people's sites, or per site with `--owner-hints`.
+
+### Slow visitors
+
+A visitor that is the slow side gets a `408`, not a `502` or `504` that blames the origin, and
+no origin or agent is skipped for it:
+
+- A request body still coming in when the response timeout runs out (the edge was waiting for
+  the visitor's next bytes, not for the origin to take them) gets the `408` page.
+- An HTTP/1.1 request head that is not complete 30 seconds after the connection opened, or after
+  the previous answer was written out in full, gets a short plain-text `408`, and the connection
+  closes. A visitor that reads a large answer slowly is never cut. A connection that sends
+  nothing in that time, or nothing after an answer (an idle keep-alive connection), just
+  closes. HTTP/2 and HTTP/3 have no such head timeout.
+
+## Owners
+
+Every site, tunnel and token belongs to an owner, an opaque name you choose. The CLI uses
+`--owner` (or `MYCEL_OWNER`), default `default`. Owners let one edge serve several customers
+or teams, each with tokens that only reach their own sites. See
+[API](/mycel/self-hosting/api#tokens) and [Owner state](/mycel/self-hosting/api#owner-state).

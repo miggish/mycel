@@ -1,0 +1,30 @@
+---
+title: Self-hosting
+description: Run Mycel on your own machines, from one edge to several places that sync from one API.
+---
+
+Mycel is open source: the code is at [github.com/miggish/mycel](https://github.com/miggish/mycel).
+You run the edge that serves your sites, its store and API, and hypha next to your origins.
+
+The edge (`mycel`), its cache and `anasto` are under the
+[AGPL-3.0-only](https://github.com/miggish/mycel/blob/main/LICENSE); hypha and the API and tunnel
+crates are under [MIT](https://github.com/miggish/mycel/blob/main/crates/hypha/LICENSE-MIT) or
+[Apache-2.0](https://github.com/miggish/mycel/blob/main/crates/hypha/LICENSE-APACHE), at your
+option.
+
+| Page | |
+| --- | --- |
+| [Install an edge](/mycel/self-hosting/install) | Install Mycel, configure an edge, create its certificate authorities, run it as a service and connect a first origin |
+| [Remote edges](/mycel/self-hosting/remote-edges) | Serve from several places: edges without a store that sync from one API node, a WireGuard mesh and a relay between them |
+| [API](/mycel/self-hosting/api) | Manage sites, tunnels and tokens over HTTP with scoped tokens; the `mycel` CLI uses it too |
+
+What sites do is described under Sites: [Sites and tunnels](/mycel/sites/sites-and-tunnels),
+[HTTPS](/mycel/sites/https), [Cache](/mycel/sites/cache) and the pages after them. On your own
+edge you also control how origins are checked: [Origins](/mycel/self-hosting/install#origins)
+and [Origin TLS](/mycel/self-hosting/api#origin-tls). hypha is described on its own page:
+[hypha](/mycel/hypha).
+
+<Callout type="note" title="On miggi">
+  To serve a site through the miggi edge instead, you only run hypha: see
+  [Connect a server](/mycel/connect-a-server).
+</Callout>

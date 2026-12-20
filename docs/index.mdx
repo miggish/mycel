@@ -1,0 +1,77 @@
+---
+title: Mycel
+description: A CDN edge you run yourself, and an agent that tunnels to it so your origin needs no open port.
+---
+
+Mycel has three parts:
+
+| Part | What it does |
+| --- | --- |
+| **Edge** (`mycel`, Rust) | Serves your sites to visitors on ports 80 and 443 and gets their certificates from Let's Encrypt. Serves static builds you deploy to it, caches and compresses responses. Fetches the rest from the site's origin: an HTTP or HTTPS server it can reach, or a tunnel. The same binary runs the Mycel API and keeps sites, tunnels and tokens in SQLite or Postgres. |
+| **hypha** (`hypha`, Rust) | Runs next to your origin and dials out to the edge over QUIC with mutual TLS. The origin needs no public IP and no open port. |
+| **anasto** (`anasto`, Rust) | Optional, on edges in several places. Keeps a WireGuard mesh between the edges, so an edge can relay a request to the edge that holds the tunnel's agent. |
+
+A visitor's request goes like this:
+
+```text
+visitor ──HTTP/HTTPS──▶ edge ──tunnel (QUIC)──▶ hypha ──HTTP──▶ your service
+                         │
+                         └──────────HTTP──────────▶ origin the edge reaches itself
+```
+
+The edge picks the site by the `Host` header. Exact names and wildcards (`*.example.com`)
+both work. Changes to sites and tunnels take effect without a restart.
+
+## Two ways to use it
+
+| | You run | Start here |
+| --- | --- | --- |
+| **On miggi** | Only hypha, next to your service. Tunnels and sites are set up in the miggi dashboard, DNS records and certificates come with them | [Connect a server](/mycel/connect-a-server) |
+| **Self-hosted** | Your own edges, their API and store, and hypha | [Self-hosting](/mycel/self-hosting) |
+
+hypha is the same in both: [hypha](/mycel/hypha) lists all its options.
+
+<Callout type="note" title="Status">
+  <Tag tone="warn">Preview</Tag> Mycel is at version 0.1 and in development. Config keys,
+  commands and API routes can still change.
+</Callout>
+
+## What works today
+
+- Sites served over HTTP, HTTPS and HTTP/3, with HSTS per site
+- Certificates from Let's Encrypt or any other ACME CA (HTTP-01, and DNS-01 for wildcards and
+  certificates per zone)
+- Redirects from HTTP to HTTPS, and from a site's other names to its canonical hostname
+- Origins over a tunnel, `http://` or `https://`; agents find all edges with one tunnel token
+- Pages: static builds served by every edge, with versions, rollback and routes to the origin;
+  redirects and rewrites per site
+- A cache on every edge, with rules, purges and brotli, zstd and gzip compression
+- WebSockets through the edge and tunnels, fallback origins and hypha health checks
+- Access rules and rate limits per site, also by country
+- Error pages for unknown hosts (`421`), unreachable origins (`502`) and slow origins (`504`)
+- An HTTP API with scoped tokens; the `mycel` CLI uses the same API
+- Traffic stats, top lists and usage per site and tunnel
+- Edges in several places that sync from one API, with a relay between them
+
+Not yet: filling one edge's cache from another.
+
+## Next steps
+
+- [Connect a server](/mycel/connect-a-server): serve a site from your server through the miggi edge
+- [hypha](/mycel/hypha): the origin agent, all options
+
+**Sites**
+
+- [Sites and tunnels](/mycel/sites/sites-and-tunnels): what the edge serves and where it fetches from
+- [HTTPS](/mycel/sites/https): certificates for your sites
+- [Cache](/mycel/sites/cache): what the edge stores, compression and purges
+- [Pages](/mycel/sites/pages): static builds served by the edges, versions and routes
+- [Failover](/mycel/sites/failover): fallback origins, several agents, health checks
+- [Access rules](/mycel/sites/access-rules): block, allow and rate-limit visitors
+- [Traffic stats](/mycel/sites/stats): requests, cache results, bytes and top lists per site
+
+**Self-hosting**
+
+- [Install an edge](/mycel/self-hosting/install): run an edge of your own and connect origins to it
+- [Remote edges](/mycel/self-hosting/remote-edges): serve from several places
+- [API](/mycel/self-hosting/api): tokens, scopes and routes

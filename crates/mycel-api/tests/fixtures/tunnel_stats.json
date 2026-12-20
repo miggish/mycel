@@ -1,0 +1,29 @@
+{
+  "from": 1794933000,
+  "to": 1794936610,
+  "step": 60,
+  "series": [
+    {
+      "t": 1794936600,
+      "requests": 55,
+      "bytes_out": 1000000,
+      "bytes_in": 4146227,
+      "errors": 1,
+      "sessions": 2
+    }
+  ],
+  "totals": {
+    "requests": 55,
+    "bytes_out": 1000000,
+    "bytes_in": 4146227,
+    "errors": 1,
+    "sessions": 2
+  },
+  "pops": [
+    {
+      "pop": "test",
+      "requests": 55,
+      "sessions": 2
+    }
+  ]
+}

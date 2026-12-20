@@ -1,0 +1,34 @@
+[package]
+name = "mycel-tunnel"
+publish = false
+description = "Wire protocol, certificates and transport of the Mycel origin tunnel"
+readme = "README.md"
+keywords = ["tunnel", "quic", "cdn", "proxy"]
+categories = ["network-programming"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+pem.workspace = true
+hyper.workspace = true
+postcard.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true

@@ -1,0 +1,52 @@
+{
+  "days": [
+    {
+      "day": "2026-11-22",
+      "owner": "default",
+      "bytes_out": 547,
+      "requests": 9,
+      "final": false,
+      "sites": [
+        {
+          "site_id": "deceb08e-bdaf-4ea9-b6b9-7358747b399f",
+          "site": "tun",
+          "bytes_out": 264,
+          "requests": 1
+        },
+        {
+          "site_id": "8178eea3-78d6-4a6e-b662-cc9b7d8e0630",
+          "site": "down",
+          "bytes_out": 243,
+          "requests": 1
+        },
+        {
+          "site_id": "4fed1bdb-0e0d-420b-b3fd-15097c985fad",
+          "site": "web",
+          "bytes_out": 30,
+          "requests": 5
+        },
+        {
+          "site_id": "848947b5-a11e-40c4-af67-1b3c7a7399b6",
+          "site": "plain",
+          "bytes_out": 10,
+          "requests": 2
+        }
+      ]
+    },
+    {
+      "day": "2026-11-22",
+      "owner": "other",
+      "bytes_out": 5,
+      "requests": 1,
+      "final": false,
+      "sites": [
+        {
+          "site_id": "0673dfa2-a0cf-4f78-9f1a-cd82687d3d67",
+          "site": "theirs",
+          "bytes_out": 5,
+          "requests": 1
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,151 @@
+---
+title: Failover
+description: Fallback origins, tunnels with several agents and hypha health checks, so a site stays up when one origin does not.
+---
+
+A site can survive a broken origin. There are three layers, from the inside out:
+
+| Layer | What fails over | Set up in |
+| --- | --- | --- |
+| [Health checks](#health-checks) | One service of a tunnel to another agent of the same tunnel | hypha's `hypha.toml` |
+| [Several agents](#tunnels-with-several-agents) | A request from one agent to another agent of the same tunnel | One enrollment per agent |
+| [Fallback origins](#fallback-origins) | A request from the origin to the next origin of the site | The site |
+
+## Fallback origins
+
+A site with an origin can list up to 4 fallback origins. They are tunnels, `http://` or
+`https://` servers like any [origin](/mycel/sites/sites-and-tunnels#origins), and the edge tries
+them in order when the origin fails. A site without an origin has none.
+
+```bash
+mycel site create web --hostname example.com --origin tunnel:app \
+  --fallback-origin https://backup.example.net --fallback-origin tunnel:spare
+mycel site update web --fallback-origin http://backup2.example.net:8080   # replaces the list
+mycel site update web --no-fallback-origins
+```
+
+`--fallback-origin` is repeatable and replaces the list. It needs a site with an origin:
+removing the origin of a site with fallback origins is refused unless the same change clears
+them (`mycel site update web --no-origin --no-fallback-origins`). In the
+API and in `mycel.jsonc` it is `fallback_origins`, a list. A `PATCH` replaces the list and `[]`
+clears it.
+
+```json
+{
+  "origin": "tunnel:app",
+  "fallback_origins": ["tunnel:spare", "https://backup.example.net"]
+}
+```
+
+```jsonc title="mycel.jsonc"
+{
+  "site": "web",
+  "hostnames": ["web.example.com"],
+  "origin": "tunnel:app",
+  "fallback_origins": ["tunnel:spare", "https://backup.example.net"]
+}
+```
+
+The file describes the whole site: a site setting left out is reset to its default on every
+deploy, so a file without `fallback_origins` clears the list. See
+[Site settings in mycel.jsonc](/mycel/sites/pages#site-settings-in-myceljsonc).
+
+An origin can be in the list once, and not the site's own origin. A tunnel must belong to the
+site's owner. The site's [certificate name](/mycel/sites/sites-and-tunnels#certificate-name)
+(`origin_tls`) applies to every `https://` origin in the list.
+
+<Callout type="note" title="On miggi">
+  Use the **Fallback origins** box in the site's **Settings**, or the `miggi` CLI with the
+  site's name or ID:
+
+  ```bash
+  miggi sites update web --fallback-origin tunnel:spare --fallback-origin https://backup.example.net
+  miggi sites update web --no-fallback-origins
+  ```
+</Callout>
+
+### When the next origin is tried
+
+What the edge does depends on whether the origin could have seen the request.
+
+| What happened | Moves on to the next origin |
+| --- | --- |
+| Nothing reached the origin: connection refused or failed, address not allowed, TLS handshake or certificate failed, tunnel without a usable agent | Any method |
+| The origin may have seen the request: no answer in time, connection broken, or an answer of `502`, `503` or `504` | `GET`, `HEAD` and `OPTIONS` only |
+
+A `POST` is therefore never sent twice. A request body goes to another origin only when it is
+empty or has a known length up to 64 KiB. Larger or chunked uploads go to one origin.
+
+An origin that failed goes to the end of the order on that edge for a while: 10 seconds,
+doubling up to 60 seconds while it keeps failing. Any other answer ends that. The site's other
+origins get the request first, and the failed one is still tried after them. This counts per
+site, so another site with the same origin is not affected. A `502`, `503` or `504` counts as a
+failure only for `GET`, `HEAD` and `OPTIONS`: a `POST`'s `503` goes to the visitor and changes
+nothing. A certificate that the site's TLS settings refuse moves on to the next origin without
+sending the origin to the end.
+
+When every origin fails, the visitor gets the last failure: its error page, or the last
+origin's `502`, `503` or `504`. The [cache](/mycel/sites/cache) stores answers from whichever
+origin answered. The visitor's own failures end the request and send no origin to the end of the
+order: an upload that breaks off (`400`), or one that comes in too slowly (`408`).
+
+A tunnel counts as one step. Its agents get their own retry first, and the next origin comes
+once the tunnel gave up. A [WebSocket](/mycel/sites/sites-and-tunnels#websockets) handshake
+moves on like a `GET` until an origin has switched protocols. A tunnel whose agents are connected
+only to other edges passes the handshake on to the next origin too, without going to the end of
+the order.
+
+A tunnel that a site falls back to cannot be deleted: the API answers `409`. It moves to another
+owner only together with the sites that use it; see
+[Moving to another owner](/mycel/self-hosting/api#moving-to-another-owner).
+
+## Tunnels with several agents
+
+A [tunnel](/mycel/sites/sites-and-tunnels#tunnels) can have any number of [hypha](/mycel/hypha)
+agents, for example one per origin server. Each enrolls with its own token. The edge sends each
+request to the healthy agent session with the fewest requests in flight.
+
+A request that fails on one agent session goes once more to another session of the tunnel on the
+same edge, of another agent when there is one. When the agent could not connect to its service,
+only another agent gets the retry. A retry happens:
+
+- When nothing reached an origin (no stream to the agent, or the agent could not connect to its
+  service), for any method.
+- When the agent's connection broke before the response head, for `GET`, `HEAD` and `OPTIONS`
+  only.
+
+A body is sent again only when it is empty or has a known length up to 64 KiB: the edge keeps a
+copy, read within the response timeout, while another agent could take the retry. With one
+agent and no fallback origins, the body of a `POST` or `PUT` streams to it at once.
+
+An agent whose service was unreachable or did not answer in time is skipped for 10 seconds,
+doubling with each failure in a row up to 60 seconds, until it answers again. When every agent
+is skipped or failing, they all still get requests, so a tunnel never refuses what it could
+try.
+
+An edge that serves the tunnel through the
+[relay](/mycel/self-hosting/remote-edges#relay-between-edges) leaves the choice of agent to the
+edge that holds the agents, which picks the same way. Once that edge took a relayed request, it
+is not retried elsewhere, unless nothing reached an agent.
+
+The tunnel's connector list ([`GET …/connectors`](/mycel/self-hosting/api#connectors)) shows
+each session's health and back-off.
+
+<Callout type="note" title="On miggi">
+  The tunnel's page lists its connectors with a **Health** column.
+</Callout>
+
+## Health checks
+
+hypha can check the services of its [ingress rules](/mycel/hypha#health-checks). A service that
+fails is taken out of the rotation: the edges send the rule's requests to another agent of the
+tunnel while one is healthy. When none is, they go to this one.
+
+```toml title="/etc/hypha/hypha.toml"
+[[ingress]]
+hostname = "app.example.com"
+service = "http://127.0.0.1:3000"
+health = { path = "/healthz", interval = "10s" }
+```
+
+An agent that sends no health reports is picked like any other.

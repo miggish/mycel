@@ -1,0 +1,6 @@
+{
+  "origin": "https://origin.example.net",
+  "origin_tls": {
+    "server_name": "origin.example.net"
+  }
+}

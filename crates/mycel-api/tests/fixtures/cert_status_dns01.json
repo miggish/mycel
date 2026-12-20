@@ -1,0 +1,22 @@
+{
+  "site_id": "6f1c2a3b-4d5e-4f60-8172-839405a6b7c8",
+  "site": "web",
+  "hostnames": [
+    "web.example.com",
+    "*.web.example.com"
+  ],
+  "covered": [
+    "web.example.com",
+    "*.web.example.com"
+  ],
+  "not_after": 1771000000,
+  "failures": 1,
+  "last_error": "no A record",
+  "next_attempt_at": null,
+  "dns01": [
+    {
+      "name": "_acme-challenge.web.example.com",
+      "target": "a273ea6b8901dd0aeaaa4a63d20c7871.acme.example.net"
+    }
+  ]
+}

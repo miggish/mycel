@@ -1,0 +1,28 @@
+[package]
+name = "anasto"
+description = "WireGuard mesh daemon for Mycel edges: owns the key and the mycel-mesh interface"
+publish = false
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+genetlink.workspace = true
+getrandom.workspace = true
+netlink-packet-core.workspace = true
+netlink-packet-generic.workspace = true
+netlink-packet-route.workspace = true
+netlink-packet-wireguard.workspace = true
+rtnetlink.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+x25519-dalek.workspace = true

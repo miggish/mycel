@@ -1,0 +1,734 @@
+---
+title: API
+description: Manage sites, tunnels and tokens over HTTP with scoped tokens.
+---
+
+The `mycel` CLI is a client of this API, so everything it does can also be done from scripts.
+Changes take effect on the edge without a restart.
+
+## Where it listens
+
+The **local socket** is always on: `api.sock` in the state directory, mode `0600`. Requests on
+it are admin and need no token; only root and the edge's user can open it.
+
+For remote clients, add a TCP listener. Requests on it need a token, except `/v1/health` (open to
+all) and the [edge routes](#edge-routes), where remote edges use their own credentials.
+
+```toml title="/etc/mycel/mycel.toml"
+[api]
+listen = "[::]:7070"
+tls_cert = "/etc/mycel/api.pem"
+tls_key = "/etc/mycel/api.key"
+# socket = "/run/mycel/api.sock"   # default: api.sock in state_dir
+```
+
+Plain HTTP is only allowed on a loopback address. Anything else needs `tls_cert` and
+`tls_key`. `listen` takes one `addr:port` or a list, one TCP socket each. It must not share a
+port with `http_listen` or `https_listen` on the same address, or on a wildcard such as `[::]`:
+the config is refused at load.
+
+`socket` outside `state_dir` must be in a directory the `mycel` user can write to. With
+`mycel.service`, a socket in `/run/mycel` needs `RuntimeDirectory=mycel` added to the unit;
+otherwise mycel cannot create the directory and does not start.
+
+## Tokens
+
+Create tokens with the CLI (on the edge, over the socket, as the `mycel` user: see [The CLI on
+an installed edge](/mycel/self-hosting/install#the-cli-on-an-installed-edge)):
+
+```bash
+mycel token create ci --scope sites:write --expires-in 90d   # bound to --owner
+mycel token create operator --scope admin --any-owner        # acts for any owner
+mycel token list --all-owners
+mycel token revoke <id>
+```
+
+The token (`mycel_…`) is shown once. The edge stores only its hash.
+
+| Scope | Allows |
+| --- | --- |
+| `sites:read`, `sites:write` | Sites and their certificates |
+| `tunnels:read`, `tunnels:write` | Tunnels and enrollment tokens |
+| `tokens:manage` | Tokens of the same owner |
+| `admin` | Everything |
+
+`write` includes `read`. A token bound to an owner only reaches paths under that owner; a token
+for any owner (`--any-owner`) acts for the owner each request names. A token cannot create a
+token with scopes it lacks. `--expires-in` takes `90d`, `12h`, `30m` or seconds; without it the
+token does not expire.
+
+## Use it
+
+Send the token as a Bearer token:
+
+```bash
+curl -H "Authorization: Bearer $MYCEL_TOKEN" \
+  https://mycel.example.com:7070/v1/owners/default/sites
+```
+
+Or point the CLI at the API node from another machine:
+
+```bash
+mycel --api https://mycel.example.com:7070 --token "$MYCEL_TOKEN" site list
+```
+
+| Option | Variable | |
+| --- | --- | --- |
+| `--api` | `MYCEL_API` | `https://…`, or `http://` on loopback |
+| `--token` | `MYCEL_TOKEN` | API token |
+| `--api-ca` | `MYCEL_API_CA` | PEM file with an extra CA for `--api` |
+| `--owner` | `MYCEL_OWNER` | Owner to work on, default `default` |
+
+## Requests and errors
+
+Request and response bodies are JSON. Sites and tunnels can be addressed by name or ID.
+
+```bash
+curl -X POST https://mycel.example.com:7070/v1/owners/default/sites \
+  -H "Authorization: Bearer $MYCEL_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name": "blog", "hostnames": ["blog.example.com"], "origin": "tunnel:app"}'
+```
+
+Errors have a status code and a body like this:
+
+```json
+{ "code": "not_found", "message": "no site blog" }
+```
+
+| Code | Status | When |
+| --- | --- | --- |
+| `bad_request` | `400` | Invalid body or value (the message says why) |
+| `unauthorized` | `401` | No token, or an unknown, revoked or expired one |
+| `forbidden` | `403` | The token lacks the scope or the owner |
+| `not_found` | `404` | No such route, or no such site, tunnel, token, edge, zone or owner |
+| `conflict` | `409` | Name or hostname already taken, or still in use |
+| `owner_frozen` | `409` | The owner is frozen; the message names the state, never the reason |
+| `owner_paused` | `409` | The owner is paused; the message names the state, never the reason |
+| `limit_reached` | `409` | The owner has as many sites or tunnels as its [limit](#owner-limits) allows |
+| `cursor_expired` | `410` | The events cursor is from another store or older than the events kept: get a cursor with `after=head`, read everything again, then follow the feed from that cursor |
+| `too_large` | `413` | Pages storage over the owner's limit, or a file over `max_file_size` |
+| `unavailable` | `503` | Not set up yet, e.g. no CAs: run `mycel ca init` on the API node |
+| `internal` | `500` | Anything else; details are in the edge log |
+
+## Server information
+
+`GET /v1/info` (any valid token) says what this Mycel is and runs, so a client can adapt to it
+instead of probing routes or copying its configuration:
+
+```json
+{
+  "version": "0.1.0",
+  "api_version": 1,
+  "features": ["zones", "owner_state", "owner_limits", "events", "branding", "pages", "tunnels"],
+  "operator": "Example CDN",
+  "help_url": "https://help.example.com",
+  "edges": { "ipv4": ["192.0.2.1"], "ipv6": ["2001:db8::1"], "target_zone": "edge.example.net" },
+  "acme": { "challenge_zone": "acme.example.net" }
+}
+```
+
+`api_version` grows only with an incompatible change to routes or bodies. Additions show up in
+`features`; a client ignores names it does not know. `operator` and `help_url` are the values
+of [Branding](/mycel/self-hosting/install#branding) (`help_url` is left out when not set).
+`edges` is [`[public]`](#public-addresses); its lists are empty and `target_zone` is left out
+without it. `acme.challenge_zone` is the `zone` of `[acme.dns01]`, where
+`_acme-challenge.<name>` of a wildcard name points with a CNAME (see
+[Wildcard names](/mycel/sites/https#wildcard-names-dns-01)); the object is empty without DNS-01.
+
+## Public addresses
+
+`[public]` in the API node's `mycel.toml` says where visitors' DNS points to reach the edges:
+addresses for A and AAAA records, and a name a site's hostname may be a CNAME to. Mycel does not
+use it itself; clients read it from `GET /v1/info`.
+
+```toml title="/etc/mycel/mycel.toml"
+[public]
+ipv4 = ["192.0.2.1"]
+ipv6 = ["2001:db8::1"]
+target_zone = "edge.example.net"   # a site's hostname may be a CNAME to it
+```
+
+All keys are optional. Unspecified and multicast addresses (and the IPv4 broadcast address) are
+refused, and `target_zone` must be a valid DNS name with at least one dot; capitals and a
+trailing dot are normalised away.
+
+## Owner limits
+
+`[owners]` in the API node's `mycel.toml` sets the default limits per owner:
+
+```toml title="/etc/mycel/mycel.toml"
+[owners]
+max_sites = 100     # default: unlimited
+max_tunnels = 20    # default: unlimited
+```
+
+Creating more is refused with `409` `limit_reached`. An owner over a lowered limit keeps what it
+has. Storage for Pages has its own limit, `max_stored_per_owner` in
+[`[pages]`](/mycel/sites/pages#configuration). An owner's own limits replace these defaults: see
+[Limits per owner](#limits-per-owner).
+
+## Owner state
+
+An owner is a tenant: everything it has (sites, tunnels, zones, owner-bound tokens) carries its
+name, and Mycel keeps nothing else about it. Its state is `active` (the default, also for an
+owner Mycel knows nothing about), `frozen` or `paused`.
+
+| State | Its sites | Refused for the owner |
+| --- | --- | --- |
+| `active` | Serve | Nothing |
+| `frozen` | Keep serving | Anything new: creating a site (also a project `PUT` that creates one) or a tunnel, Pages `missing`, blob uploads and version commits, and moving sites or tunnels into the owner. `409` `owner_frozen` |
+| `paused` | Serve the edge's "paused" page (`503`) | The same: new sites and tunnels, Pages uploads and commits, moves into the owner. `409` `owner_paused` |
+
+Everything else still works in both states: edits, deletes, activating or deactivating a Pages
+version, reading. Pages storage over its limit stays `413` `too_large`.
+
+`PUT /v1/owners/{owner}/state` takes a state and an optional reason:
+
+```json
+{ "state": "frozen", "reason": "review" }
+```
+
+The reason is ignored for `active`. An unknown key is `400`. The answer is
+`{"owner", "state", "reason"?, "since"?}` with `since` in Unix seconds (left out for `active`).
+Setting the state the owner already has only replaces the reason. The route needs a token for
+every owner (or the socket); an owner-bound token gets `403`.
+
+`GET /v1/owner-states` lists the frozen and paused owners, `?state=frozen` or `?state=paused`
+only one kind (`active` is `400`). `GET /v1/owners/{owner}` answers `{"owner", "state", "limits"}`
+with the [limits](#limits-per-owner). The owner's own token may read it.
+
+The CLI wraps these routes. Setting a state and listing owners need the socket (run it on the API
+node) or a token for every owner; with an owner-bound token the CLI says so instead of a bare
+`403`.
+
+```bash
+mycel owner show acme                                  # state and limits
+mycel owner state acme                                 # the state only
+mycel owner state acme frozen --reason "abuse report"  # frozen, paused or active
+mycel owner list                                       # frozen and paused owners
+mycel owner list --state paused                        # paused owners only
+```
+
+The reason is for the operator, so internal notes are fine. Only a token for every owner and the
+local socket see it, in these answers and in `owner.state_changed` events. The owner's own token
+never does, and the `409` `owner_frozen` and `owner_paused` messages name the state, not the
+reason.
+
+`PUT /v1/owners/{owner}/pause` with `{"paused": true, "reason": "…"}` is the simpler pause-only
+interface: it makes the owner `paused`, and `false` makes a paused owner `active` again. On a
+frozen owner, pausing makes it `paused` and lifting that pause makes it `active`: the freeze does
+not come back. Use the state route when the freeze matters. `false` on an owner that is not
+paused changes nothing. It answers `{"owner", "paused", "reason"?, "since"?}`.
+`GET /v1/paused-owners` lists the paused owners only. Both need a token for every owner.
+
+## Limits per owner
+
+`GET /v1/owners/{owner}/limits` answers what an owner may have and has:
+
+```json
+{
+  "owner": "acme",
+  "overrides": { "pages_storage": null, "max_sites": 10, "max_tunnels": null },
+  "effective": { "pages_storage": 1073741824, "max_sites": 10, "max_tunnels": null },
+  "used": { "sites": 3, "tunnels": 1, "pages_stored": 52428800 }
+}
+```
+
+`overrides` are the owner's own limits and `effective` is what applies: an override where set,
+else the default from `mycel.toml` (`[owners]` for sites and tunnels, `max_stored_per_owner` in
+`[pages]` for `pages_storage`). `null` in `effective` means unlimited, `null` in `overrides` the
+default. `used` is counted the way the limits are (`pages_stored` in bytes). The owner's own
+token may read it.
+
+`PUT /v1/owners/{owner}/limits` replaces all three overrides: a key that is missing or `null` goes
+back to the default, and `{}` clears them. Values are whole numbers from 0 up; an unknown key or
+another type is `400`. The answer is the same as the `GET`. The route needs a token for every
+owner; an owner-bound token gets `403`. Over a limit, creating a site or tunnel is `409`
+`limit_reached` and Pages storage is `413` `too_large`; an owner above a lowered limit keeps what
+it has.
+
+The CLI shows the three views and sets limits. Each option replaces only that limit (the CLI
+reads the current ones first and sends all three), `default` goes back to the node's default,
+and `--reset` clears all of them. Setting needs the socket or a token for every owner.
+
+```bash
+mycel owner limits acme                              # own, effective and used
+mycel owner limits acme --max-sites 10 --pages-storage 2G
+mycel owner limits acme --max-tunnels default
+mycel owner limits acme --reset
+```
+
+## Events feed
+
+`GET /v1/events` (a token for every owner; it also lists events of no owner) and
+`GET /v1/owners/{owner}/events` (the owner's own token may read it) list what happened to sites,
+tunnels, zones, certificates and owners, oldest first:
+
+```json
+{
+  "events": [
+    {
+      "cursor": "s1.42",
+      "at": 1764064800,
+      "kind": "owner.state_changed",
+      "owner": "acme",
+      "data": { "state": "frozen", "reason": "review", "previous": "active" }
+    }
+  ],
+  "cursor": "s1.42"
+}
+```
+
+An event has `cursor`, `at` (Unix seconds), `kind`, `owner` (left out for events of the whole
+node), `subject` (what it is about; left out when a kind has none) and `data` (`null` for none).
+A client skips kinds and keys it does not know. Every event is written in the same transaction
+as the change it reports, so a change and its event appear together.
+
+| Parameter | Meaning |
+| --- | --- |
+| `after` | A cursor from an earlier page, or `head`: no events, only the current cursor, to follow the feed from now on. Without it the feed starts at the oldest event kept |
+| `wait` | Seconds to wait for an event when there is none yet, at most `60`, default `0`. The answer comes as soon as there is one, empty when the time is up |
+| `limit` | Events per page, `1` to `1000`, default `100` |
+| `kinds` | Comma-separated kinds; an entry ending in `.` matches every kind that starts with it (`cert.,owner.state_changed`) |
+
+A client keeps the `cursor` of each answer and asks with `after=<cursor>`. Cursors are opaque. A
+page that is not full returns the end of the feed as its cursor, past events the `kinds` filter
+or the owner skipped, so an empty page can still move the cursor on. A write by this API node
+wakes a waiting request at once, a write by another process within a second. Events are kept for
+30 days. A cursor older than that, or from another store, is `410` `cursor_expired`: get the
+current cursor with `after=head` first, read the current state again (sites, tunnels,
+owners, …), then go on from that cursor. An event may then come twice, which does no harm. A
+malformed cursor is `400`.
+
+| Kind | Subject | Data |
+| --- | --- | --- |
+| `site.created`, `site.updated`, `site.deleted` | The site's ID | `name` (also at a delete) |
+| `tunnel.created`, `tunnel.updated`, `tunnel.deleted` | The tunnel's ID | `name` (also at a delete) |
+| `zone.created`, `zone.updated`, `zone.deleted` | The zone's name | |
+| `cert.issued` | The site's ID, or the zone's name | `hostnames`, `not_after`, `renewal`, `zone` (zone certificates) |
+| `cert.failed` | As `cert.issued` | `error`, `next_attempt_at` (or `null`), `hostnames` |
+| `cert.expiring` | As `cert.issued` | `not_after` |
+| `tunnel.agent_connected`, `tunnel.agent_disconnected` | The tunnel's ID | `edge` (PoP name), `agent` |
+| `tunnel.down`, `tunnel.up` | The tunnel's ID | |
+| `owner.state_changed` | | `state`, `reason` (only for a token for every owner), `previous` |
+| `owner.limits_changed` | | `overrides`: the owner's own limits as set |
+| `usage.day_final` | | The owner's traffic of a UTC day, as `GET /v1/usage` lists it, with `final` true |
+
+`site.updated` also comes when a Pages version is activated or deactivated. A site, tunnel or
+zone moved to another owner is `*.deleted` for the old owner and `*.created` for the new one.
+`cert.expiring` comes once per certificate that has 14 days or less left (half of `[acme]
+renew_before_days` when that is shorter) and was not renewed, and only from the node that issues
+certificates. `usage.day_final` comes once per owner with traffic and day, when the day is
+final.
+
+The API node sees tunnel health from the edges' session reports: `tunnel.agent_connected` is an
+agent's first session on an edge, `tunnel.agent_disconnected` its last one gone, `tunnel.down` no
+session of the tunnel on any edge any more and `tunnel.up` one again. It keeps what it saw in
+memory only. After a start it waits 90 seconds, long enough for every running edge to report,
+and takes what it then sees as given, so a restart reports no tunnel as down and can miss a
+change that happened meanwhile. With edges reporting to several API nodes, each writes the events
+for its share.
+
+## Sites
+
+A site's JSON has the same keys as the CLI's options and the
+[site settings in mycel.jsonc](/mycel/sites/pages#site-settings-in-myceljsonc). `POST` creates a
+site (`201`), `PUT` replaces it, and `PATCH` changes the keys it names; a list in a `PATCH`
+replaces the whole list. A plain `PUT` without a list clears it.
+
+| Key | |
+| --- | --- |
+| `redirects`, `rewrites` | At most 100 each. A redirect is `{"source", "destination", "permanent"?, "status"?}`, `permanent` defaults to `false`; a rewrite is `{"source", "destination"}`. See [Redirects and rewrites](/mycel/sites/pages#redirects-and-rewrites) |
+| `fallback_origins` | At most 4 origins, tried in order after `origin`; only with an origin. See [Failover](/mycel/sites/failover) |
+| `rules` | Access rules, at most 100. See [Access rules](/mycel/sites/access-rules) |
+| `cache`, `cache_rules` | See [Cache](#cache) |
+| `header_rules` | See [Header rules](/mycel/sites/sites-and-tunnels#header-rules) |
+
+Invalid values answer `400` with the reason: a bad pattern, an unknown placeholder, a redirect
+loop, an unknown key inside a rule such as `statusCode`, or inside a rule's `rate`. `DELETE` of
+a tunnel a site falls back to answers `409`.
+
+```json
+PATCH /v1/owners/default/sites/web
+{
+  "redirects": [{ "source": "/blog/*", "destination": "/posts/:splat", "permanent": true }],
+  "rewrites": [{ "source": "/app/*", "destination": "/app/index.html" }]
+}
+```
+
+`GET` and `PUT …/sites/{site}/routes` read and replace the site's
+[routes](/mycel/sites/pages#routes).
+
+### Project files
+
+`PUT /v1/owners/{owner}/sites/{site}/project` sets a whole site as a project file
+(`mycel.jsonc`) describes it: every key of the site but `name` (absent keys take their
+defaults), plus `routes` (present, also `[]`, replaces them; absent keeps them). A missing site
+is created under the name in the path (`201`; an ID never creates one, `404`), an existing one
+keeps its name (`200`). A project that changes nothing sends no update to the edges.
+
+```json
+PUT /v1/owners/default/sites/web/project
+{
+  "hostnames": ["web.example.com"],
+  "origin": "tunnel:app",
+  "redirects": [{ "source": "/blog/*", "destination": "/posts/:splat", "permanent": true }],
+  "routes": [{ "path": "/api/*", "target": "origin" }]
+}
+```
+
+The answer is the site, with `"managed": {"at": <unix s>, "by": "…"}`. `by` is the caller
+(`local`, `token:<id>`), or what a token for every owner names in the `x-mycel-on-behalf-of`
+header, as for Pages versions; another token that names one gets `403`.
+
+While managed, `PUT` and `PATCH` of the site and `PUT …/routes` answer `409` `conflict` ("site
+web is managed by mycel.jsonc: change the file and deploy, or unlink it"). An empty `PATCH` (`{}`,
+it changes nothing), purges, certificate renewal, Pages, reading and delete still work.
+`DELETE …/sites/{site}/managed` unlinks it and answers the site.
+
+## Cache
+
+A site's JSON has `cache` (default `true`) and `cache_rules`. `PATCH` with `cache_rules`
+replaces all rules:
+
+```json
+{
+  "cache": true,
+  "cache_rules": [
+    { "path": "/_next/static/*", "action": { "ttl": 31536000 } },
+    { "path": "/api/*", "action": "bypass" }
+  ]
+}
+```
+
+A purge takes one of `url`, `prefix` or `tag`, or nothing for the whole site. The API answers
+`202` once the purge is recorded; edges apply it with their next config update.
+
+```bash
+curl -X POST https://mycel.example.com:7070/v1/owners/default/sites/blog/purge \
+  -H "Authorization: Bearer $MYCEL_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"url": "https://blog.example.com/about"}'
+```
+
+A URL or prefix must be on one of the site's hostnames. See [Cache](/mycel/sites/cache) for what
+is stored.
+
+## Origin
+
+A site's `origin` is `tunnel:<name>`, `http://host[:port]` or `https://host[:port]`. For
+`https://` origins the edge checks the certificate against the public CAs. Addresses refused by
+the edge are set in [`[origins]`](/mycel/self-hosting/install#origins). The API itself does not
+check them: it stores any origin, and an edge that refuses the address answers visitors with
+`502` "Origin address not allowed" when it would connect.
+
+### Origin TLS
+
+`origin_tls` changes how the edge checks an `https://` origin. Both keys are optional:
+
+```json
+{
+  "origin": "https://192.0.2.10:8443",
+  "origin_tls": { "verify": "none", "server_name": "app.internal.example" }
+}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `verify` | `public` | `public` checks the certificate against public CAs. `none` does not check it |
+| `server_name` | the origin's host | Sent as SNI and checked against the certificate. A DNS name or an IP, no wildcard |
+
+Use `server_name` when the origin is an IP address, or its certificate is for another name.
+
+<Callout type="warning" title="verify none">
+  `none` is an opt-in for origins with a self-signed certificate. The traffic is encrypted but
+  the origin is not authenticated: anyone on the path can intercept it. Prefer a tunnel or a
+  real certificate.
+</Callout>
+
+`origin_tls` applies to every `https://` origin of the site, fallback origins included. A site
+with no `https://` origin left drops it. `PATCH` with `origin_tls` replaces the whole object,
+`{}` resets it, and a `PATCH` without it keeps it. With the CLI:
+
+```bash
+mycel site create app --hostname app.example.com \
+  --origin https://192.0.2.10:8443 --origin-verify none \
+  --origin-server-name app.internal.example
+
+mycel site update app --origin-verify public --origin-server-name ""   # empty clears
+```
+
+The CLI warns about `--origin-verify none`.
+
+## Zones
+
+Zones serve [zone certificates](/mycel/sites/https#zone-certificates). Whoever runs DNS for the
+zones reports them with `PUT /v1/zones/{zone}` (the owner in the body) and removes them with
+`DELETE /v1/zones/{zone}` or `DELETE /v1/owners/{owner}/zones/{zone}`; these need a token for
+every owner. `GET /v1/zones` lists all of them with their certificates. An owner sees its own
+with `GET /v1/owners/{owner}/zones` and `GET …/zones/{zone}`, switches one off with
+`PATCH …/zones/{zone}` and `{"enabled": false}`, and asks for a new certificate with
+`POST …/zones/{zone}/cert/renew`.
+
+## Moving to another owner
+
+An admin for every owner (the socket or an `admin` token not bound to an owner; a bound one gets
+`403`) hands things from one owner to another, keeping their IDs and names.
+`POST /v1/owners/{owner}/tunnels/{tunnel}/move` with `{"to"}` moves a tunnel and every site that
+uses it (`mycel tunnel move <tunnel> --to <owner>`); the answer is the tunnel.
+`POST /v1/owners/{owner}/move` moves zones and sites in one transaction, all or nothing:
+
+```json
+POST /v1/owners/acme/move
+{
+  "to": "acct",
+  "zones": ["example.com"],
+  "sites": ["web", "blog"],
+  "tunnels": "move",
+  "dry_run": false
+}
+```
+
+`zones` are names of the owner's zones, `sites` IDs or names of its sites (both default to none).
+A tunnel the moving sites use moves along once every site using it moves. When a site staying
+behind uses it too, `"tunnels": "move"` (the default) refuses the move. `"detach"` moves the site
+without it: its tunnel origin is cleared, and the site serves its Pages version, or "Nothing
+deployed yet". That is refused when the site's routes send paths to the origin or it has
+fallback origins. A tunnel that only serves as a fallback origin does not move along: a move that
+would leave a site falling back to another owner's tunnel is refused (both moves), so a moving
+site's fallback tunnels move with the sites whose origin they are, or the fallbacks change first.
+`"dry_run": true` checks everything and answers the same, changing nothing. The answer:
+
+```json
+{
+  "from": "acme",
+  "to": "acct",
+  "zones": ["example.com"],
+  "sites": ["<site id>", "…"],
+  "tunnels": ["<tunnel id>"],
+  "detached": []
+}
+```
+
+With `"tunnels": "detach"`, `detached` lists each site moved without its tunnel, as
+`{ "site": "<site id>", "tunnel": "<tunnel id>" }`.
+
+What goes along: a zone's certificate; a site's hostnames, certificate, settings, Pages versions
+and past purges; a tunnel's agents and enrollment tokens. The new owner gets its own rows for the
+sites' Pages files: they count against its storage limit, and it can deploy with them without
+uploading again. The old owner's files that no version of its own uses any more go after
+`[pages] uncommitted_ttl`. Past usage stays with the old owner. A day counts whole for the owner
+the site had when the day was first summed, so the day of the move goes to the new owner only if
+the site's usage of that day was not summed before the move. The old owner's sites that stay
+under a moved zone keep the zone's certificate as a retired one, as when a zone is deleted, until
+they have their own. Edges pick the move up with their next sync. In the
+[events feed](#events-feed) each moved zone, tunnel and site is deleted for the old owner and
+created for the new one.
+
+| Status | When |
+| --- | --- |
+| `400` | `to` is the owner itself or not a valid owner; an unknown field |
+| `404` | A zone or site the owner does not have |
+| `409` | `to` is paused (`owner_paused`) or frozen (`owner_frozen`); `to` has a site or tunnel of a moving one's name; a zone belongs to another owner; a tunnel is used by a staying site, as origin or fallback origin (unless detached); a detached site routes paths to its origin or has fallback origins; a moving site falls back to a tunnel that stays; or `to` would go over `[pages] max_stored_per_owner` with the sites' files |
+
+The storage message reads like `acct would store 70 B of 60 B allowed for Pages after the move`.
+The new owner's older versions make room first, as for an upload, and files it has already count
+once. `dry_run` reports it too.
+
+## Connectors
+
+`GET /v1/owners/{owner}/tunnels/{tunnel}/connectors` lists the agents of a tunnel across the
+edges, oldest first: the edge in the API's process, and remote edges that reported in detail
+within 90 seconds. `edges.missing` names the PoPs of known edges (those with a tunnel listener)
+whose sessions the API does not have; empty means the list is complete.
+
+```json
+{
+  "connectors": [
+    {
+      "connector_id": "6f1c…",
+      "connected_at": 1764064800,
+      "agent": { "version": "0.1.0", "hostname": "web-1", "os": "linux", "arch": "x86_64" },
+      "sessions": [
+        {
+          "session_id": "0b8e…",
+          "pop": "pop-c",
+          "edge_id": null,
+          "remote_addr": "[2001:db8::10]:51234",
+          "connected_at": 1764064800,
+          "conn_index": 0,
+          "cert_not_after": 1771840800
+        }
+      ]
+    }
+  ],
+  "edges": { "known": 2, "reporting": 1, "missing": ["pop-b"] }
+}
+```
+
+`edge_id` is `null` for the edge in the API's process. `cert_not_after` (Unix seconds) is when the
+client certificate that edge holds for the session expires: the one the session started with, or
+the one the agent renewed to over it. After a renewal the agent replaces its other sessions with
+ones on the new certificate; until then, or while a replacement fails, its own certificate is
+newer than those sessions show. Edges that do not report it leave it out.
+
+A session the edge does not see as healthy has `health`. `failing` lists the agent's ingress
+rules whose [health check](/mycel/hypha#health-checks) fails (`hostname path`, `*` and `/*` for
+any), and `backoff_until` (Unix seconds) says until when the edge skips the agent after its
+service was unreachable or slow:
+
+```json
+"health": { "failing": ["app.example.com /api/*"], "backoff_until": 1764064860 }
+```
+
+## WireGuard mesh
+
+Every edge has a mesh address (`mesh.address`, link-local in `fe80::/64`) in `GET /v1/edges` and
+`GET /v1/edges/{edge}`. `POST /v1/edges` takes `{"name", "mesh_address"?}`; the default is the
+next free `fe80::<n>`. It answers `400` for a bad address and `409` for a taken address or name.
+`mesh` also holds `public_key`, `endpoint_v6` and `endpoint_v4` once the edge reported them.
+
+`GET /v1/mesh` lists every node, the API node's own edge as `local:<pop>` included:
+`{"node", "edge_id"?, "address", "public_key"?, "endpoint_v6"?, "endpoint_v4"?, "updated_at"}`.
+`PATCH /v1/mesh/{node}` with `{"address": "fe80::2"}` changes the address and answers the node
+(`400` for a bad address or an unknown field, `404` for no such node, `409` for a taken address);
+`{}` changes nothing. An edge reports itself with `PUT /v1/edge/mesh` (`204`, unknown fields
+ignored):
+
+```json
+PUT /v1/edge/mesh
+{
+  "public_key": "<base64, 32 bytes>",
+  "endpoint_v6": "[2001:db8::1]:9535",
+  "endpoint_v4": "192.0.2.1:9535"
+}
+```
+
+It answers `400` for a bad key or endpoint (IPv4 in `endpoint_v6`, link-local, port 0), and `409`
+when another node has that key. A change reaches the other edges with the next sync; see
+[WireGuard mesh](/mycel/self-hosting/remote-edges#wireguard-mesh).
+
+## Relay stats
+
+`GET /v1/relay/stats` answers what went over the
+[relay](/mycel/self-hosting/remote-edges#relay-between-edges) between the edges, per pair of edges
+as the first one counted it, in `[from, to)` with one point per `step`. The parameters, defaults
+and limits are those of the [traffic stats](/mycel/sites/stats#time-series); minute buckets are
+kept 48 hours, hour buckets 90 days. `state` is the peer as that edge last reported it (left out
+if it never did; states not reported for 48 hours are dropped):
+
+```json
+{
+  "from": 1796840000,
+  "to": 1796843600,
+  "step": 60,
+  "pairs": [
+    {
+      "pop": "pop-a",
+      "peer": "pop-b",
+      "totals": { "sent": 12, "refused": 0, "failed": 1, "served": 3, "bytes_to": 4096, "bytes_from": 81920 },
+      "series": [
+        { "t": 1796843400, "sent": 12, "refused": 0, "failed": 1, "served": 3, "bytes_to": 4096, "bytes_from": 81920 }
+      ],
+      "state": { "connected": true, "backed_off": false, "holders": 2, "as_of": 1796843540 }
+    }
+  ]
+}
+```
+
+| Field | |
+| --- | --- |
+| `sent` | Relayed requests the peer took |
+| `refused` | The peer had no session or was busy |
+| `failed` | The peer did not answer |
+| `served` | Requests from the peer this edge answered as the holder |
+| `bytes_to`, `bytes_from` | Request and response bodies to and from the peer |
+| `holders` | Tunnels the peer held agent sessions of |
+
+The visitors' requests count once in the site and tunnel stats, at the edge they came to,
+relayed or not. `mycel edge relay [--hours N]` prints the totals per pair.
+
+## Stats and usage
+
+See [Traffic stats](/mycel/sites/stats): `GET /v1/owners/{owner}/stats`, `…/stats/top`,
+`…/tunnels/{tunnel}/stats` and `GET /v1/usage`.
+
+## Routes
+
+| Method | Path | Scope |
+| --- | --- | --- |
+| `GET` | `/v1/health` | none |
+| `GET` | `/v1/me` | any token |
+| `GET` | `/v1/info` | any token |
+| `GET` `POST` | `/v1/owners/{owner}/sites` | `sites:read`, `sites:write` |
+| `GET` `PUT` `PATCH` `DELETE` | `/v1/owners/{owner}/sites/{site}` | `sites:read`, `sites:write` |
+| `GET` `PUT` | `/v1/owners/{owner}/sites/{site}/routes` | `sites:read`, `sites:write` |
+| `PUT` | `/v1/owners/{owner}/sites/{site}/project` | `sites:write` |
+| `DELETE` | `/v1/owners/{owner}/sites/{site}/managed` | `sites:write` |
+| `GET` | `/v1/owners/{owner}/certs` | `sites:read` |
+| `POST` | `/v1/owners/{owner}/sites/{site}/cert/renew` | `sites:write` |
+| `POST` | `/v1/owners/{owner}/sites/{site}/purge` | `sites:write` |
+| `POST` | `/v1/owners/{owner}/sites/{site}/pages/missing` | `sites:write` |
+| `PUT` | `/v1/owners/{owner}/sites/{site}/pages/blobs/{hash}` | `sites:write` |
+| `GET` `POST` | `/v1/owners/{owner}/sites/{site}/pages/versions` | `sites:read`, `sites:write` |
+| `POST` | `/v1/owners/{owner}/sites/{site}/pages/versions/{version}/activate` | `sites:write` |
+| `POST` | `/v1/owners/{owner}/sites/{site}/pages/deactivate` | `sites:write` |
+| `GET` | `/v1/owners/{owner}/stats` | `sites:read` |
+| `GET` | `/v1/owners/{owner}/stats/top` | `sites:read` |
+| `GET` | `/v1/owners/{owner}/zones` | `sites:read` |
+| `GET` `PATCH` | `/v1/owners/{owner}/zones/{zone}` | `sites:read`, `sites:write` |
+| `DELETE` | `/v1/owners/{owner}/zones/{zone}` | `sites:write`, token not bound to an owner |
+| `POST` | `/v1/owners/{owner}/zones/{zone}/cert/renew` | `sites:write` |
+| `GET` | `/v1/owners/{owner}` | `sites:read` |
+| `PUT` | `/v1/owners/{owner}/state` | `sites:write`, token not bound to an owner |
+| `GET` | `/v1/owner-states` | `sites:read`, token not bound to an owner |
+| `GET` | `/v1/owners/{owner}/limits` | `sites:read` |
+| `PUT` | `/v1/owners/{owner}/limits` | `sites:write`, token not bound to an owner |
+| `PUT` | `/v1/owners/{owner}/pause` | `sites:write`, token not bound to an owner |
+| `GET` | `/v1/paused-owners` | `sites:read`, token not bound to an owner |
+| `GET` | `/v1/events` | `sites:read`, token not bound to an owner |
+| `GET` | `/v1/owners/{owner}/events` | `sites:read` |
+| `GET` | `/v1/usage` | `sites:read`, token not bound to an owner |
+| `GET` | `/v1/zones` | `sites:read`, token not bound to an owner |
+| `PUT` `DELETE` | `/v1/zones/{zone}` | `sites:write`, token not bound to an owner |
+| `GET` `POST` | `/v1/owners/{owner}/tunnels` | `tunnels:read`, `tunnels:write` |
+| `GET` `PATCH` `DELETE` | `/v1/owners/{owner}/tunnels/{tunnel}` | `tunnels:read`, `tunnels:write` |
+| `GET` | `/v1/owners/{owner}/tunnels/{tunnel}/stats` | `tunnels:read` |
+| `GET` | `/v1/owners/{owner}/tunnels/{tunnel}/connectors` | `tunnels:read` |
+| `POST` | `/v1/owners/{owner}/tunnels/{tunnel}/enrollments` | `tunnels:write` |
+| `POST` | `/v1/owners/{owner}/tunnels/{tunnel}/move` | `admin`, token not bound to an owner |
+| `POST` | `/v1/owners/{owner}/move` | `admin`, token not bound to an owner |
+| `GET` `POST` | `/v1/owners/{owner}/tokens` | `tokens:manage` |
+| `DELETE` | `/v1/owners/{owner}/tokens/{id}` | `tokens:manage` |
+| `GET` `POST` | `/v1/tokens` | `admin`, token not bound to an owner |
+| `DELETE` | `/v1/tokens/{id}` | `admin`, token not bound to an owner |
+| `GET` `POST` | `/v1/edges` | `admin`, token not bound to an owner |
+| `GET` `DELETE` | `/v1/edges/{edge}` | `admin`, token not bound to an owner |
+| `POST` | `/v1/edges/{edge}/enrollments` | `admin`, token not bound to an owner |
+| `GET` | `/v1/mesh` | `admin`, token not bound to an owner |
+| `PATCH` | `/v1/mesh/{node}` | `admin`, token not bound to an owner |
+| `GET` | `/v1/relay/stats` | `admin`, token not bound to an owner |
+
+`{site}`, `{tunnel}` and `{edge}` take a name or an ID. `{node}` is an edge's name or ID, or
+`local:<pop>` for the API node's own edge.
+
+### Edge routes
+
+[Remote edges](/mycel/self-hosting/remote-edges) use these routes themselves. `mycel edge enroll`
+and the edge daemon call them; you don't need them in scripts.
+
+| Method | Path | Auth |
+| --- | --- | --- |
+| `POST` | `/v1/edge/enroll` | The edge enrollment token in the body |
+| `GET` | `/v1/edge/sync` | The edge's client certificate (mTLS) |
+| `GET` | `/v1/edge/me` | The edge's client certificate (mTLS) |
+| `POST` | `/v1/edge/renew` | The edge's client certificate (mTLS) |
+| `POST` | `/v1/edge/agent-enrollments` | The edge's client certificate (mTLS) |
+| `POST` | `/v1/edge/agent-renewals` | The edge's client certificate (mTLS) |
+| `PUT` | `/v1/edge/sessions` | The edge's client certificate (mTLS) |
+| `PUT` | `/v1/edge/listener` | The edge's client certificate (mTLS) |
+| `PUT` | `/v1/edge/mesh` | The edge's client certificate (mTLS) |
+| `PUT` | `/v1/edge/stats` | The edge's client certificate (mTLS) |
+| `GET` | `/v1/edge/pages/{version}` | The edge's client certificate (mTLS) |
+| `GET` | `/v1/edge/pages/blobs/{hash}` | The edge's client certificate (mTLS) |

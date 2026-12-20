@@ -1,0 +1,368 @@
+---
+title: Remote edges
+description: Run edges in several places that sync their sites, tunnels and certificates from one Mycel API, with a relay between them.
+---
+
+With one machine, a single `mycel` runs the store, the API and the edge. To serve from
+several places (PoPs), one node keeps the store and the API, and the other nodes are
+**remote edges**: they have no store and sync everything from the API over mutual TLS. They
+keep the last config on disk and serve through API outages.
+
+```text
+              ┌──────────── API node (role = "api" or "all") ────────────┐
+              │  store · API · ACME issuer · CAs                         │
+              └──────▲───────────────────────▲───────────────────────────┘
+                     │ sync (HTTPS, mTLS)    │
+            ┌────────┴───────┐      ┌────────┴───────┐
+            │ edge "pop-a"   │      │ edge "pop-b"   │   role = "edge"
+            └──▲─────────▲───┘      └──▲─────────▲───┘
+         visitors     hypha         visitors   hypha
+```
+
+<Callout type="note" title="Status">
+  <Tag tone="warn">Preview</Tag> Remote edges are in preview. Config keys, commands and routes
+  can still change.
+</Callout>
+
+## Roles
+
+`role` in `mycel.toml` sets what a node runs:
+
+| Role | Runs | |
+| --- | --- | --- |
+| `all` | Store, API, ACME issuer and edge | Default. One machine does everything |
+| `api` | Store, API and ACME issuer | Serves no visitors; remote edges sync from it |
+| `edge` | Edge only | Needs `[sync]`; keeps its last config on disk |
+
+An API node with `role = "all"` serves visitors itself as well as the remote edges.
+
+## API node
+
+Remote edges reach the API over its TCP listener with HTTPS, so `[api]` needs `listen`,
+`tls_cert` and `tls_key`:
+
+```toml title="/etc/mycel/mycel.toml (API node)"
+pop = "api"
+role = "api"
+state_dir = "/var/lib/mycel"
+operator = "Example CDN"                 # optional, default: Mycel
+help_url = "https://help.example.com"    # optional
+
+[api]
+listen = "[::]:7443"
+tls_cert = "/etc/mycel/api.pem"
+tls_key = "/etc/mycel/api.key"
+
+[owners]                                 # optional default limits per owner
+max_sites = 100
+
+[public]                                 # optional, what GET /v1/info tells clients
+ipv6 = ["2001:db8::1"]
+target_zone = "edge.example.net"
+```
+
+Edges check the API's certificate against the system roots, or against `[sync] api_ca`.
+mycel's own ACME issuer does not cover the API listener. Use a certificate for the API's name
+from a public CA (certbot, for example), or one from a private CA whose certificate goes into
+`[sync] api_ca` on every edge.
+
+mycel runs as the `mycel` user and cannot start if it cannot read the certificate or the key.
+Install both owned by `mycel`, the key with mode `0600`:
+
+```bash
+sudo install -o mycel -g mycel -m 0644 api.pem /etc/mycel/api.pem
+sudo install -o mycel -g mycel -m 0600 api.key /etc/mycel/api.key
+```
+
+`operator` and `help_url` name the operator on every edge's own pages. The API node keeps them in
+the store and every edge gets them with its sync; until then an edge shows the values of its own
+`mycel.toml`, so give the edges the same two keys (or leave both out). With several API nodes on
+one store, give them the same values. `[owners]` and `[public]` belong on the API node, which
+answers for them. See [Branding](/mycel/self-hosting/install#branding),
+[Public addresses](/mycel/self-hosting/api#public-addresses) and
+[Owner limits](/mycel/self-hosting/api#owner-limits).
+
+Set the node up as in [Run as a service](/mycel/self-hosting/install#run-as-a-service). An
+API-only node serves no agents, so its `ca init` has no `--server-name`; without it, `ca init`
+creates only the CAs. Commands on the installed node run as described in
+[The CLI on an installed edge](/mycel/self-hosting/install#the-cli-on-an-installed-edge):
+
+```bash
+sudo -u mycel mycel --config /etc/mycel/mycel.toml ca init
+```
+
+If `mycel` already ran without CAs, restart it: the API then accepts edge client certificates.
+
+## Add an edge
+
+### Create it
+
+On the API node:
+
+```bash
+sudo -u mycel mycel --config /etc/mycel/mycel.toml edge create pop-a
+```
+
+This prints a one-time enrollment token (`mycel_edge_…`), valid for 24 hours.
+
+### Configure the edge node
+
+The edge node needs the binary, the `mycel` user, the directories, `/etc/mycel/mycel.toml` and
+the unit from [Run as a service](/mycel/self-hosting/install#run-as-a-service), without
+`ca init` and without starting the unit yet. Its `mycel.toml`:
+
+```toml title="/etc/mycel/mycel.toml (edge node)"
+pop = "pop-a"
+role = "edge"
+state_dir = "/var/lib/mycel"
+tunnel_listen = "203.0.113.10:443"   # this PoP's own unicast address, or a list
+
+[sync]
+api = "https://api.example.com:7443"
+# api_ca = "/etc/mycel/api-ca.pem"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `[sync] api` | required | `https://host:port` of the API's TCP listener. Only `https://` |
+| `[sync] api_ca` | system roots | PEM file with the CA of the API's certificate, readable by the `mycel` user |
+
+An edge has no store, no API and no ACME issuer of its own: with `role = "edge"`, the config
+may not have `[store]`, `[api] listen` or `[acme]`, and `mycel` refuses to start if it does.
+For which address agents should use, see the tip under
+[Configuration](/mycel/self-hosting/install#configuration).
+
+`[http3]` is set per edge, since each edge has its own addresses. The UDP bindings of HTTP/3 and
+the tunnel listener must not overlap; see [HTTP/3](/mycel/self-hosting/install#http3). The
+per-site HTTP/3 and HSTS settings come from the API like the rest of a site.
+
+### Enroll and start
+
+On the edge node, as the `mycel` user, so that the keys belong to the service:
+
+```bash
+sudo -u mycel mycel --config /etc/mycel/mycel.toml edge enroll mycel_edge_… \
+  --server-name pop-a.edge.example.com
+sudo -u mycel mycel --config /etc/mycel/mycel.toml check
+systemctl enable --now mycel
+```
+
+`--server-name` is the DNS name agents use to reach this edge, at its unicast address.
+Repeat it for more names; agents check them when they connect.
+
+The edge makes its own keys. The API signs two certificates, both from the edge CA: a client
+certificate for the API (90 days, renewed automatically over the API) and the server certificate
+for agents. No CA key leaves the API node.
+
+On an edge, `mycel check` shows the client certificate's expiry, the saved config and whether
+the API is reachable. The state directory gets these files on top of the usual ones:
+
+| File | |
+| --- | --- |
+| `node.pem`, `node.key` | Client certificate for the API |
+| `edge-config.json` | The last config from the API (mode `0600`; it holds certificate keys) |
+
+## How syncing works
+
+The edge asks the API for changes since the version it has (`GET /v1/edge/sync?since=<version>`).
+The first time, it gets everything. The API answers as soon as something changes, or with `204`
+after 30 seconds. The edge applies the change, writes `edge-config.json` and asks again.
+
+If the API is unreachable, the edge keeps serving with what it has and retries with backoff.
+After a restart it starts from `edge-config.json`, so it serves even if the API is still down.
+
+Sites, tunnels, certificates and cache purges changed on the API node reach every edge within
+seconds, without a restart. Each edge has a cache of its own; see
+[Cache](/mycel/sites/cache#purge) for how purges catch up after an outage. Edges send their
+[traffic stats](/mycel/sites/stats) to the API with `PUT /v1/edge/stats`.
+
+## Agents
+
+Agents find the edges on their own. Each edge puts the address where agents reach it in the
+store (`PUT /v1/edge/listener`), and every edge tells its agents the current list. hypha keeps
+connections to every edge in it; see [Finding the edges](/mycel/hypha#finding-the-edges). A node
+is in the edge list only with a tunnel listener that agents reach.
+
+Set where agents reach each edge, and the address in the tunnel tokens, under `[tunnel]`
+([Tunnel endpoint](/mycel/self-hosting/install#tunnel-endpoint)):
+
+```toml title="/etc/mycel/mycel.toml (API node)"
+[tunnel]
+public_endpoint = "tunnel.example.com:443"   # e.g. a name with every edge's address
+```
+
+```toml title="/etc/mycel/mycel.toml (edge node)"
+[tunnel]
+advertise = "pop-a.edge.example.com:443"     # needed while tunnel_listen is [::]
+```
+
+`hypha` can enroll through any edge. A remote edge passes the token and the agent's
+certificate request to the API, which signs it with the
+[tunnel CA](/mycel/self-hosting/install#certificate-authorities). Certificate renewals take
+the same way: the edge passes the session's current certificate (the one the agent connected
+with, or the one it last renewed to on that connection) and its request, and the API checks
+that certificate itself. With the token from `mycel tunnel create`, the agent needs no edge
+addresses in `hypha.toml`:
+
+```toml title="hypha.toml"
+credentials_dir = "/var/lib/hypha"
+
+[[ingress]]
+service = "http://localhost:8080"
+```
+
+One agent can connect to several edges with the same credentials: every edge's server
+certificate comes from the same edge CA, and every edge trusts the agent's certificate. To pin
+an agent to some edges, list them as `[[edge]]` with each edge's own `server_name` (the
+`--server-name` it got from `mycel edge enroll`); see [Fixed edges](/mycel/hypha#fixed-edges).
+
+Edges report their agent sessions to the API, so `mycel tunnel list` counts the connections
+on all edges, and the [connector list](/mycel/self-hosting/api#connectors) shows each agent
+(version, host, OS, architecture) with its sessions per edge.
+
+## Certificates for visitors
+
+The ACME issuer runs only on the API node. Before the CA validates, it waits up to 15 seconds
+until the active edges have the challenge, so the CA gets the right answer from any edge; see
+[How certificates are issued](/mycel/sites/https#how-certificates-are-issued).
+
+## Manage edges
+
+Run these on the API node, or anywhere with `--api` and an `admin` token not bound to an
+owner. Here and below, commands are written as `mycel …`; on the installed node, run them as
+`sudo -u mycel mycel --config /etc/mycel/mycel.toml …`
+([The CLI on an installed edge](/mycel/self-hosting/install#the-cli-on-an-installed-edge)).
+
+```bash
+mycel edge list               # status, agent sessions, server names
+mycel edge show pop-a         # config version, certificate expiry
+mycel edge token pop-a        # a new enrollment token, e.g. for a replacement machine
+mycel edge delete pop-a       # its certificate stops working at once
+```
+
+To replace an edge's machine, run `mycel edge token pop-a` and `mycel edge enroll` on the new
+machine. The old machine's certificate stops working.
+
+<Callout type="note" title="CLI on an edge node">
+  On an edge node, the CLI reaches the API only with
+  `mycel --api https://api.example.com:7443 --token …`.
+</Callout>
+
+## Upgrading
+
+The order depends on what the release adds:
+
+- **Edges report something new**, such as a stats dimension: the API node goes first. An older
+  API refuses an edge's whole minute report that names it.
+- **Sites get something new**: the edges go first. An older edge ignores a site field it does not
+  know and serves the site without that setting. It skips an access rule with a condition or
+  action it does not know, with a warning in its log, and a skipped `block` rule lets the
+  traffic through. So for a release that adds rule conditions or actions, upgrade every edge
+  before the API accepts the new rules.
+- **Both**: the API node, then every edge, and only then let sites use what is new.
+
+Agents (hypha) can follow at any time while the tunnel protocol stays the same: an edge refuses
+an agent of another protocol version (see [Protocol](/mycel/hypha#protocol)).
+
+Upgrade a binary before you add a new section (such as `[mesh]` or `[relay]`) to its config; see
+[Configuration](/mycel/self-hosting/install#configuration). For the store, the copy before an
+upgrade and going back, see [Upgrade](/mycel/self-hosting/install#upgrade).
+
+## WireGuard mesh
+
+Every edge can take part in a WireGuard mesh of its own, on the interface `mycel-mesh`. The
+[relay](#relay-between-edges) uses it to pass requests between edges.
+
+The `anasto` daemon makes the key pair (the private key never leaves the node) and owns the
+`mycel-mesh` interface. Its UDP port is its `--port`, default `9535`. Mycel stays unprivileged:
+it talks to anasto over a unix socket, reports the public key and where peers reach the node,
+and hands anasto the mesh state. `dist/anasto.service` runs anasto under systemd; the comments at
+its top list the setup steps (a user `anasto`, the `wireguard` kernel module).
+
+```toml title="/etc/mycel/mycel.toml (edge node)"
+[mesh]
+endpoint_v6 = "2001:db8::7"          # this node's own unicast address (IPv6 preferred)
+endpoint_v4 = "192.0.2.7"            # and/or IPv4
+socket = "/run/anasto/anasto.sock"   # anasto's socket [default: this]
+```
+
+`[mesh]` is optional; without it nothing is reported. `role = "api"` has no edge and ignores it.
+The API node's own edge (`role = "all"`) writes the same data straight into the store.
+
+- **Endpoints** are IP literals from this file, never detected: edges often share anycast
+  addresses, and a peer must reach this very node. Loopback, link-local, multicast and
+  unspecified addresses are refused. The port is anasto's.
+- **Public key and port** come from anasto's hello on the socket, asked every 30 seconds. While
+  anasto is not running, nothing is reported (one warning, then debug lines). A new key replaces
+  the old one within 30 seconds. Remote edges send `PUT /v1/edge/mesh`; an API without that
+  route logs one warning, then debug lines.
+- **Mesh state**: on the same connection Mycel hands anasto its own address and the other edges
+  from the edge list (address, key, endpoints; edges without a key are left out), at once when
+  it changes and every 30 seconds. While Mycel or the API is down, anasto keeps the last set it
+  applied.
+- **Address**: the API gives each node an address in `fe80::/64`; the edge does not configure
+  it.
+
+```bash
+mycel edge create pop-c --mesh-address fe80::3   # default: the next free fe80::1, ::2, …
+mycel edge set pop-c --mesh-address fe80::4      # a name, an ID or local:<pop> (the API node's own edge)
+mycel edge mesh                                  # every node, the API node included
+```
+
+The API routes are under [WireGuard mesh](/mycel/self-hosting/api#wireguard-mesh).
+
+## Relay between edges
+
+A visitor who reaches an edge without an agent session for the tunnel is served through an edge
+that has one, over the mesh: the request goes to that edge, which sends it to its agent, and the
+answer comes back the same way. Without the relay the visitor gets a `502`. The hop limit is 1:
+the edge that holds the agent never relays again, so a request cannot go around. A relayed
+response carries `x-mycel-via: <PoP of the edge that held the agent>` next to `x-mycel-pop`
+(still the PoP the visitor reached). It is left out when the edge served the request with its
+own session.
+
+```toml title="/etc/mycel/mycel.toml (edge node)"
+[relay]
+interface = "mycel-mesh"   # the mesh interface the relay listens on [default: this]
+port = 9536                # UDP; the same on every edge [default: this]
+```
+
+- **Needs the mesh**: anasto and `[mesh]` (see above), and the edge's server certificate
+  (`mycel ca init` or `mycel edge enroll --server-name …`): the edges check each other's server
+  certificate against the edge CA. The relay listens on the node's mesh address on `interface`
+  only, never on a public address. Open UDP `port` between the mesh addresses and nowhere else.
+  The edge list carries no relay port, so every edge uses the same one.
+- **Connections**: every edge dials every other edge in the edge list that has a mesh address:
+  QUIC with mutual TLS, both certificates from the edge CA. Agent certificates do not pass. A
+  peer is known by its mesh address (WireGuard ties it to the peer's key). A deleted edge gets
+  no new connection, and its open one is dropped as soon as the edge list changes. A peer that
+  dials from another port than `port` is refused, with one warning per peer.
+- **Holders**: each edge announces to its peers the tunnels it holds agent sessions of, whenever
+  that set changes, and the relay asks again (`WhoHas`) before it answers `502`. When no peer
+  says yes, the relay does not ask again for that tunnel for 5 seconds; a holder that a peer
+  announces in that time is used at once. An edge without `[relay]` announces nothing, so it is
+  never used as a holder. It can still hold agent sessions and serve its own visitors.
+- **Choice**: if several edges hold the tunnel, the relay takes the closest one (lowest round
+  trip time) and tries a second if the first has no session. If the first does not accept the
+  request within 3 seconds, or fails before accepting it once the request may have reached it,
+  only `GET`, `HEAD`, `OPTIONS` and `TRACE` go to a second; other methods get a `502` rather than
+  run twice. A failure after a peer accepted the request goes to no other peer.
+- **No WebSockets**: relay peers pass requests, not upgraded connections. A WebSocket handshake
+  at an edge without an agent session for the tunnel gets a `502`
+  `WebSockets need the agent on this edge`, or goes to the next fallback origin if the site has
+  one. Let hypha connect to every edge, so each edge has its own session.
+- **Response timeout**: the holder waits for its agent's response head for the relaying edge's
+  `response_timeout`, capped at 600 seconds, plus 5 seconds. A `response_timeout` above 600
+  seconds is allowed; `mycel check` and the edge at start warn that relayed requests time out
+  sooner.
+- **Counters**: per peer, requests sent, refused, failed and served, and bytes each way, with
+  one log line a minute while they are not zero. They go to the API with the minutes of stats,
+  together with the peers' state (connected, backed off, tunnels held), for
+  [`GET /v1/relay/stats`](/mycel/self-hosting/api#relay-stats) and `mycel edge relay`. A tunnel's
+  requests answered through the relay also count in its stats; the store keeps their number
+  apart (column `relayed`), the API does not answer it.
+
+```bash
+mycel edge relay              # totals per pair of edges, the last hour
+mycel edge relay --hours 24   # at most 2160 (90 days)
+```

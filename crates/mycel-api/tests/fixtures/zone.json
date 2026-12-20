@@ -1,0 +1,22 @@
+{
+  "name": "example.com",
+  "owner": "acme",
+  "enabled": true,
+  "dns01": {
+    "name": "_acme-challenge.example.com",
+    "target": "a379a6f6eeafb9a55e378c118034e275.acme.example.net"
+  },
+  "cert": {
+    "covered": [
+      "example.com",
+      "*.example.com"
+    ],
+    "not_after": 1771000000,
+    "live": true,
+    "failures": 0,
+    "last_error": null,
+    "next_attempt_at": null
+  },
+  "created_at": 1770000000,
+  "updated_at": 1770000100
+}

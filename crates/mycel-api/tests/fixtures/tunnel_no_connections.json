@@ -1,0 +1,11 @@
+{
+  "id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "owner": "acme",
+  "name": "app",
+  "enabled": true,
+  "enrolled_at": null,
+  "pending_enrollments": 1,
+  "sites": [],
+  "created_at": 1763300000,
+  "updated_at": 1763300200
+}

@@ -1,0 +1,170 @@
+---
+title: Access rules
+description: Block or allow visitors by path, method, address, country or User-Agent, and limit how often a client may ask.
+---
+
+A site can carry an ordered list of access rules. They block, allow and rate-limit requests at
+the edge, before anything reaches the cache, [Pages](/mycel/sites/pages) or your origin.
+
+```bash
+mycel site rule add web /login --method POST --rate 10/min
+mycel site rule add web '/admin/*' --ip 203.0.113.0/24 --allow
+mycel site rule add web '/admin/*' --block
+mycel site rule add web --country XX --user-agent BadBot --block
+mycel site rule list web      # positions start at 1
+mycel site rule remove web 2
+```
+
+The path is optional and defaults to `*`. Conditions are repeatable (`--method`, `--ip`,
+`--country`). Each rule needs one action: `--block`, `--allow` or `--rate N/PERIOD`, with the
+period `s`, `min`, `h`, `day` or a duration (`100/s`, `20/30s`, `100/5m`). `--position N`
+inserts the rule at that place instead of the end.
+
+In the API and in `mycel.jsonc` the list is `rules`: a `PATCH` replaces it and `[]` clears it.
+A site has at most 100 rules.
+
+```json
+{
+  "rules": [
+    {
+      "path": "/login",
+      "methods": ["POST"],
+      "action": "rate_limit",
+      "rate": { "requests": 10, "period": 60 }
+    },
+    {
+      "path": "/admin/*",
+      "ips": ["203.0.113.0/24"],
+      "action": "allow"
+    },
+    { "path": "/admin/*", "action": "block" },
+    { "countries": ["XX"], "user_agent": "BadBot", "action": "block" }
+  ]
+}
+```
+
+```jsonc title="mycel.jsonc"
+{
+  "site": "web",
+  "hostnames": ["web.example.com"],
+  "rules": [
+    {
+      "path": "/login",
+      "methods": ["POST"],
+      "action": "rate_limit",
+      "rate": { "requests": 10, "period": 60 }
+    }
+  ]
+}
+```
+
+The file describes the whole site: a site setting left out is reset to its default on every
+deploy, so a file without `rules` clears the access rules. See
+[Site settings in mycel.jsonc](/mycel/sites/pages#site-settings-in-myceljsonc).
+
+<Callout type="note" title="On miggi">
+  Rules and rate limits are free in every plan. Use the site's **Access** tab, or the `miggi`
+  CLI with the site's name or ID. It takes the same options as `mycel site rule`:
+
+  ```bash
+  miggi sites access-rule add web /login --method POST --rate 10/min
+  miggi sites access-rule add web '/admin/*' --ip 203.0.113.0/24 --allow
+  miggi sites access-rule add web --country XX --user-agent BadBot --block
+  miggi sites access-rule list web
+  miggi sites access-rule remove web 2
+  ```
+</Callout>
+
+## Conditions
+
+A rule matches when every condition it has holds. A condition with several values matches when
+any of them does.
+
+| Key | Meaning |
+| --- | --- |
+| `path` | A path pattern, `*` matches anything (the default). Matched against the decoded path without the query |
+| `methods` | HTTP methods, stored in upper case |
+| `ips` | Client addresses or networks, IPv4 and IPv6 CIDRs, stored without host bits |
+| `countries` | Two-letter ISO country codes, stored in upper case; see [Countries](#countries) |
+| `user_agent` | A substring of the `User-Agent` header, case-insensitive |
+
+A rule has up to 16 methods, 1,000 addresses or networks and 300 countries. The `user_agent`
+is 1 to 256 bytes.
+
+## Actions
+
+The edge goes through the rules from top to bottom:
+
+| Action | What happens |
+| --- | --- |
+| `block` | Answers `403` ("Access denied"). Evaluation ends |
+| `allow` | The request goes on. The remaining rules are skipped |
+| `rate_limit` | Counts the request. Over the limit it answers `429` ("Too many requests") with `Retry-After`. Otherwise the next rules still apply, so limits stack |
+
+Put the narrow `allow` before the broad `block`, as in the example above.
+
+## Rate limits
+
+A `rate_limit` rule needs `rate`: `requests` (1 to 1,000,000) per `period` in seconds (1 to
+86,400). The count is kept per client address and per edge:
+
+- An IPv6 client counts by its /64 network.
+- Edges do not share counts: a client spread over several locations gets the limit at each.
+- Every rate rule has its own count, even two identical ones. A rule that an update leaves
+  unchanged keeps its count; an edited one starts over.
+
+Each edge keeps up to `limiter_max_keys` (client, rate rule) pairs, 100,000 by default; see
+[Access rules](/mycel/self-hosting/install#access-rules). One site holds at most an eighth of
+them (at least 1,000, never more than the bound). Past its share, the site's own oldest pairs
+start afresh first, so a flood of distinct clients at one site cannot reset another site's
+limits. Only when the bound itself is reached do the oldest pairs of all sites go.
+
+## What is matched
+
+The check comes right after the edge found the site: before redirects, the cache, Pages and the
+origin. A refused request costs little, and cached content is covered too.
+
+The path is decoded, and runs of `/` count as one (`//admin/x` is `/admin/x`). Nothing else is
+normalized:
+
+- Paths match case-sensitively. `/Admin/x` is not `/admin/*`.
+- `;` parameters stay: `/admin;x/users` is not `/admin/*`.
+- `\` (also a decoded `%5C`) is not a `/`.
+
+If your origin ignores case, or treats `;` or `\` specially (some Java and Windows servers),
+write the rules for that too, for example `/Admin/*` and `/admin;*`.
+
+## Countries
+
+A `countries` condition uses a GeoIP database on the edge. A client whose country is unknown
+matches no country condition. Mycel does not download the database: you place it on each edge
+yourself, see [Access rules](/mycel/self-hosting/install#access-rules). Without it, country rules
+never match on that edge; the edge logs this once at start.
+
+<Callout type="note" title="On miggi">
+  miggi provides the database on its edges and keeps it current. miggi uses
+  [IP Geolocation by DB-IP](https://db-ip.com), IP to Country Lite, licensed CC BY 4.0.
+</Callout>
+
+## Responses and logs
+
+| Status | When |
+| --- | --- |
+| `403` | A `block` rule matched |
+| `429` | A rate limit was exceeded; `Retry-After` says when to try again |
+
+Visitors see no details of the rule; the edge log has the rule's position. Refused requests
+count as `4xx` in the [stats](/mycel/sites/stats) and as `blocked` and `rate_limited` in the
+status top list.
+
+Bad rules answer `400` with the reason, for example a `rate_limit` without `rate`, a bad network
+or country code, or an unknown key inside a rule or its `rate`.
+
+## Rules from a newer Mycel
+
+An edge skips a rule with a condition or action it does not know, with a warning in its log, and
+a skipped `block` rule lets the traffic through. For the order in which to upgrade, see
+[Upgrading](/mycel/self-hosting/remote-edges#upgrading).
+
+In API answers, a rule made by a newer version can show `"action": "unknown"`. Such a rule
+cannot be sent back: change it with a client that knows it, or update the client.

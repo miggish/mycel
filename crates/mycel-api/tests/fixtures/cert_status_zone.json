@@ -1,0 +1,28 @@
+{
+  "site_id": "6f1c2a3b-4d5e-4f60-8172-839405a6b7c8",
+  "site": "web",
+  "hostnames": [
+    "web.example.com",
+    "a.b.example.com",
+    "shop.example.org"
+  ],
+  "covered": [
+    "a.b.example.com"
+  ],
+  "not_after": 1771000000,
+  "failures": 0,
+  "last_error": null,
+  "next_attempt_at": null,
+  "zone_served": [
+    {
+      "hostname": "web.example.com",
+      "zone": "example.com",
+      "not_after": 1772000000
+    },
+    {
+      "hostname": "shop.example.org",
+      "zone": "example.org",
+      "not_after": 1773000000
+    }
+  ]
+}
