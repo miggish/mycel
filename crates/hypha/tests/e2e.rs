@@ -425,22 +425,24 @@ async fn tunnel_without_client_certificate_is_refused() {
         .await
         .unwrap();
     let conn = Connection::from(conn);
-    let (mut writer, mut reader) = conn.open().await.unwrap();
-    let _ = writer
-        .send(Frame::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            connector_id: Uuid::new_v4(),
-            conn_index: 0,
-            agent: "test".into(),
-        }))
-        .await;
-    let answer = tokio::time::timeout(Duration::from_secs(5), reader.next())
-        .await
-        .unwrap();
-    assert!(
-        !matches!(answer, Some(Ok(Frame::Welcome(_)))),
-        "edge welcomed an agent without certificate"
-    );
+    // The edge may close the connection before the stream is open.
+    if let Ok((mut writer, mut reader)) = conn.open().await {
+        let _ = writer
+            .send(Frame::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                connector_id: Uuid::new_v4(),
+                conn_index: 0,
+                agent: "test".into(),
+            }))
+            .await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), reader.next())
+            .await
+            .unwrap();
+        assert!(
+            !matches!(answer, Some(Ok(Frame::Welcome(_)))),
+            "edge welcomed an agent without certificate"
+        );
+    }
     let reason = conn.closed().await;
     assert!(reason.contains("client certificate required"), "{reason}");
 
