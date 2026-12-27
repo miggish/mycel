@@ -1,0 +1,43 @@
+# Labels pull requests so the release notes (.github/release.yml) get their
+# sections without anyone labelling by hand: by changed paths
+# (.github/labeler.yml) and by title prefix. pull_request_target gives the
+# token write access for pull requests from forks; nothing of the pull request
+# is checked out or run, the workflow reads only the changed file names and
+# the title through the API.
+name: labeler
+
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  label:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/labeler@v6
+        with:
+          sync-labels: true
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            // "Fix: ...", "Docs: ...", "Feature: ..."; "!" before the colon
+            // or a "Breaking:" prefix marks a breaking change.
+            const title = context.payload.pull_request.title;
+            const rules = [
+              [/^(fix|fixes|bugfix)\b/i, "bug"],
+              [/^(docs?)\b/i, "documentation"],
+              [/^(feat|feature|add)\b/i, "enhancement"],
+              [/^breaking\b|^[^:]*!:/i, "breaking-change"],
+            ];
+            const labels = rules.filter(([re]) => re.test(title)).map(([, l]) => l);
+            if (labels.length) {
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: context.payload.pull_request.number,
+                labels,
+              });
+            }

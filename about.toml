@@ -1,0 +1,20 @@
+# cargo-about: third-party license notices of the shipped binaries
+# (release workflow: cargo about generate about.hbs > THIRD-PARTY-NOTICES.txt).
+accepted = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+workarounds = ["ring"]
+# The binaries are Linux musl builds; ignore dependencies of other targets.
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+# Mycel's own crates (publish = false) are covered by their LICENSE files.
+private = { ignore = true }
