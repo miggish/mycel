@@ -152,9 +152,10 @@ Repeat it for more names; agents check them when they connect.
 
 The edge makes its own keys. The API signs two certificates, both from the edge CA: a client
 certificate for the API (90 days, renewed automatically over the API) and the server certificate
-for agents. No CA key leaves the API node.
+for agents (825 days, renewed over the API on the same key and for the same names about 90 days
+after it was issued). No CA key leaves the API node.
 
-On an edge, `mycel check` shows the client certificate's expiry, the saved config and whether
+On an edge, `mycel check` shows when both certificates expire, the saved config and whether
 the API is reachable. The state directory gets these files on top of the usual ones:
 
 | File | |
@@ -235,7 +236,7 @@ owner. Here and below, commands are written as `mycel …`; on the installed nod
 
 ```bash
 mycel edge list               # status, agent sessions, server names
-mycel edge show pop-a         # config version, certificate expiry
+mycel edge show pop-a         # config version, certificate expiries
 mycel edge token pop-a        # a new enrollment token, e.g. for a replacement machine
 mycel edge delete pop-a       # its certificate stops working at once
 ```

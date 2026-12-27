@@ -19,6 +19,8 @@ pub struct Model {
     pub cert_sha256: Option<String>,
     pub prev_cert_sha256: Option<String>,
     pub cert_not_after: Option<i64>,
+    /// Expiry of its tunnel server certificate, as last signed by the API.
+    pub server_cert_not_after: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

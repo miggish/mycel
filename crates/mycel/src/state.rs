@@ -3,7 +3,7 @@
 //! ```text
 //! mycel.db                      the store (SQLite), unless [store] url is set
 //! api.sock                      the local API socket (admin)
-//! edge.pem      edge.key        server certificate of the tunnel listener
+//! edge.pem      edge.key        server certificate of the tunnel listener, renewed on its key
 //! server-name                   the name in edge.pem, for `hypha enroll --server-name`
 //! edge-ca.pem                   the edge CA certificate; agents pin it
 //! node.pem      node.key        a remote edge's client certificate for the API
@@ -238,9 +238,22 @@ impl State {
     pub fn server_identity(
         &self,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), StateError> {
-        let chain = pki::certs_from_pem(&read_file(&self.path(&format!("{SERVER}.pem")))?)?;
+        let chain = self.server_chain()?;
         let key = pki::key_from_pem(&read_file(&self.path(&format!("{SERVER}.key")))?)?;
         Ok((chain, key))
+    }
+
+    /// The server certificate chain alone (`edge.pem`, without the key).
+    pub fn server_chain(&self) -> Result<Vec<CertificateDer<'static>>, StateError> {
+        Ok(pki::certs_from_pem(&read_file(
+            &self.path(&format!("{SERVER}.pem")),
+        )?)?)
+    }
+
+    /// Replaces the server certificate with one on the same key (renewal):
+    /// `edge.pem` in one atomic write, `edge.key` stays.
+    pub fn replace_server_cert(&self, cert_pem: &str) -> Result<(), StateError> {
+        write_file(&self.path(&format!("{SERVER}.pem")), cert_pem, false)
     }
 
     fn create_dir(&self) -> Result<(), StateError> {
@@ -325,6 +338,30 @@ mod tests {
             read_file(&state.edge_ca_path()).unwrap(),
             edge_ca.cert_pem()
         );
+        fs::remove_dir_all(state.dir()).unwrap();
+    }
+
+    /// A renewed server certificate replaces `edge.pem`; `edge.key` and the
+    /// rest stay as they are.
+    #[test]
+    fn replaced_server_cert_keeps_the_key() {
+        let state = temp_state();
+        let edge_ca = Ca::generate("mycel edge CA").unwrap();
+        state.write_server(&edge_ca, &["edge.test".into()]).unwrap();
+        let key_pem = read_file(&state.path("edge.key")).unwrap();
+        let (old, key) = state.server_identity().unwrap();
+        let csr = pki::csr_for_key(&key, "mycel edge server").unwrap();
+        let renewed = edge_ca
+            .issue_server_for_csr(&csr, &pki::dns_names(&old[0]))
+            .unwrap();
+        state.replace_server_cert(&renewed).unwrap();
+        let (chain, key) = state.server_identity().unwrap();
+        assert_eq!(chain, pki::certs_from_pem(&renewed).unwrap());
+        assert_ne!(chain[0], old[0]);
+        assert!(pki::key_matches_cert(&key, &chain[0]));
+        assert_eq!(read_file(&state.path("edge.key")).unwrap(), key_pem);
+        assert_eq!(state.server_name().unwrap(), "edge.test");
+        assert!(state.has_server_identity());
         fs::remove_dir_all(state.dir()).unwrap();
     }
 

@@ -210,6 +210,9 @@ pub(crate) async fn check(args: &Args) -> Result<(), String> {
         (_, true, true) => println!("tunnels: on"),
         _ => println!("tunnels: off (run `mycel ca init --server-name <name>`)"),
     }
+    if config.role != Role::Api {
+        print_server_cert(&state);
+    }
     if let Some(acme) = &config.acme {
         mycel::acme::check_files(acme)?;
         match &acme.dns01 {
@@ -277,6 +280,7 @@ async fn check_remote_edge(config: &Config) -> Result<(), String> {
             "off (no server certificate)"
         }
     );
+    print_server_cert(&state);
     let api = mycel::remote::RemoteApi::new(sync, state).map_err(|err| err.to_string())?;
     match api.me().await {
         Ok(edge) => println!(
@@ -286,6 +290,22 @@ async fn check_remote_edge(config: &Config) -> Result<(), String> {
         Err(err) => println!("API {}: {err}", sync.api),
     }
     Ok(())
+}
+
+/// The expiry of the server certificate in the state directory, if there is
+/// one; the edge renews it on its own.
+fn print_server_cert(state: &mycel::state::State) {
+    if !state.has_server_identity() {
+        return;
+    }
+    match state.server_chain() {
+        Ok(chain) => {
+            if let Some(at) = chain.first().and_then(mycel_tunnel::pki::not_after) {
+                println!("server certificate: until {}", format_time(at));
+            }
+        }
+        Err(err) => println!("server certificate: unreadable ({err})"),
+    }
 }
 
 /// Whether the config a remote edge saved has a country rule; `None` when

@@ -133,19 +133,22 @@ pub(crate) async fn edge_command(
                 return Ok(());
             }
             println!("{} ({})", edge.name, edge.id);
-            println!("  status:       {}", edge_status(&edge));
+            println!("  status:              {}", edge_status(&edge));
             if !edge.server_names.is_empty() {
-                println!("  server names: {}", edge.server_names.join(", "));
+                println!("  server names:        {}", edge.server_names.join(", "));
             }
             if let Some(version) = edge.version_acked {
-                println!("  version:      {version}");
+                println!("  version:             {version}");
             }
             if let Some(at) = edge.cert_not_after {
-                println!("  certificate:  until {}", format_time(at));
+                println!("  client certificate:  until {}", format_time(at));
+            }
+            if let Some(at) = edge.server_cert_not_after {
+                println!("  server certificate:  until {}", format_time(at));
             }
             if let Some(mesh) = &edge.mesh {
                 println!(
-                    "  mesh:         {} ({}, endpoints {})",
+                    "  mesh:                {} ({}, endpoints {})",
                     mesh.address,
                     key_text(mesh.public_key.as_deref()),
                     endpoints_text(mesh.endpoint_v6.as_deref(), mesh.endpoint_v4.as_deref())

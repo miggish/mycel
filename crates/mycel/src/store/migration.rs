@@ -37,6 +37,7 @@ impl MigratorTrait for Migrator {
             Box::new(M0024MarkdownNegotiation),
             Box::new(M0025FallbacksAccessRules),
             Box::new(M0026OwnersEvents),
+            Box::new(M0027EdgeServerCert),
         ]
     }
 
@@ -51,11 +52,17 @@ impl MigratorTrait for Migrator {
 /// gives up. Add one only with a test that reverts it on a store with data
 /// and compares the schema with a store migrated only to the one before
 /// (as in `store::downgrade`'s tests).
-pub(super) const VERIFIED_DOWNS: &[(&str, &str)] = &[(
-    "m0026_owners_events",
-    "drops the owner limits and the events feed; frozen owners become active, paused owners stay \
-     paused",
-)];
+pub(super) const VERIFIED_DOWNS: &[(&str, &str)] = &[
+    (
+        "m0027_edge_server_cert",
+        "forgets when the edges' server certificates expire",
+    ),
+    (
+        "m0026_owners_events",
+        "drops the owner limits and the events feed; frozen owners become active, paused owners \
+         stay paused",
+    ),
+];
 
 struct M0001Init;
 
@@ -2334,6 +2341,48 @@ async fn events_pruned_through(manager: &SchemaManager<'_>) -> Result<Option<i64
     })
 }
 
+struct M0027EdgeServerCert;
+
+impl MigrationName for M0027EdgeServerCert {
+    fn name(&self) -> &str {
+        "m0027_edge_server_cert"
+    }
+}
+
+#[derive(DeriveIden)]
+enum EdgesServerCert {
+    #[sea_orm(iden = "edges")]
+    Table,
+    ServerCertNotAfter,
+}
+
+/// When each edge's tunnel server certificate expires, as the API last
+/// signed it; NULL for edges enrolled before it was recorded.
+#[async_trait]
+impl MigrationTrait for M0027EdgeServerCert {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(EdgesServerCert::Table)
+                    .add_column(big_integer_null(EdgesServerCert::ServerCertNotAfter))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(EdgesServerCert::Table)
+                    .drop_column(EdgesServerCert::ServerCertNotAfter)
+                    .to_owned(),
+            )
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -2359,7 +2408,7 @@ mod tests {
         for test in crate::store::testing::all().await {
             let db = test.store.db();
             // Down to before m0024.
-            Migrator::down(db, Some(3)).await.unwrap();
+            Migrator::down(db, Some(4)).await.unwrap();
             let manager = SchemaManager::new(db);
             assert!(
                 !manager
@@ -2385,7 +2434,7 @@ mod tests {
         for test in crate::store::testing::all().await {
             let db = test.store.db();
             // Down to before m0017.
-            Migrator::down(db, Some(10)).await.unwrap();
+            Migrator::down(db, Some(11)).await.unwrap();
             assert!(
                 !SchemaManager::new(db)
                     .has_column("pages_versions", "seq")
@@ -2465,7 +2514,7 @@ mod tests {
         for test in crate::store::testing::all().await {
             let db = test.store.db();
             // Down to before m0019.
-            Migrator::down(db, Some(8)).await.unwrap();
+            Migrator::down(db, Some(9)).await.unwrap();
             let manager = SchemaManager::new(db);
             assert!(!manager.has_column("sites", "http3").await.unwrap());
             assert!(!manager.has_column("sites", "hsts").await.unwrap());
@@ -2525,7 +2574,7 @@ mod tests {
         for test in crate::store::testing::all().await {
             let db = test.store.db();
             // Down to before m0020.
-            Migrator::down(db, Some(7)).await.unwrap();
+            Migrator::down(db, Some(8)).await.unwrap();
             let manager = SchemaManager::new(db);
             assert!(!manager.has_column("sites", "managed_at").await.unwrap());
             assert!(!manager.has_column("sites", "managed_by").await.unwrap());
@@ -2594,7 +2643,7 @@ mod tests {
         for test in crate::store::testing::all().await {
             let db = test.store.db();
             // Down to before m0021.
-            Migrator::down(db, Some(6)).await.unwrap();
+            Migrator::down(db, Some(7)).await.unwrap();
             let manager = SchemaManager::new(db);
             assert!(!manager.has_column("sites", "redirects").await.unwrap());
             assert!(!manager.has_column("sites", "rewrites").await.unwrap());
@@ -2679,7 +2728,7 @@ mod tests {
                 .unwrap();
 
             // Down to before m0022.
-            Migrator::down(db, Some(5)).await.unwrap();
+            Migrator::down(db, Some(6)).await.unwrap();
             let manager = SchemaManager::new(db);
             assert!(!manager.has_table("edge_mesh").await.unwrap());
             // The store's edge queries read `edge_mesh`, which is gone here: count the rows with
@@ -2739,7 +2788,7 @@ mod tests {
             store.record_stats(&report).await.unwrap();
 
             // Down to before m0023.
-            Migrator::down(db, Some(4)).await.unwrap();
+            Migrator::down(db, Some(5)).await.unwrap();
             let manager = SchemaManager::new(db);
             for table in ["relay_stats_minutes", "relay_stats_hours", "relay_peers"] {
                 assert!(!manager.has_table(table).await.unwrap(), "{table}");
@@ -2787,7 +2836,7 @@ mod tests {
             let web = testing::site_spec("web", &["web.example.com"], "http://10.0.0.1:80");
             let before = store.create_site(DEFAULT_OWNER, web).await.unwrap();
             // Down to before m0025.
-            Migrator::down(db, Some(2)).await.unwrap();
+            Migrator::down(db, Some(3)).await.unwrap();
             assert!(!has("fallback_origins").await && !has("access_rules").await);
             Migrator::up(db, None).await.unwrap();
             assert!(has("fallback_origins").await && has("access_rules").await);
@@ -2867,7 +2916,7 @@ mod tests {
                 .unwrap();
             write.commit().await.unwrap();
 
-            Migrator::down(db, Some(1)).await.unwrap();
+            Migrator::down(db, Some(2)).await.unwrap();
             let manager = SchemaManager::new(db);
             for table in ["owner_states", "owner_limits", "events"] {
                 assert!(!manager.has_table(table).await.unwrap(), "{table}");

@@ -782,3 +782,145 @@ async fn renewal_without_a_writable_certificate_file() {
     agent.shutdown().await;
     edge.shutdown().await;
 }
+
+/// The server certificate chain the edge's tunnel listener presents to a
+/// new connection.
+async fn presented_chain(
+    edge: SocketAddr,
+    edge_ca: &rustls::pki_types::CertificateDer<'static>,
+) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let client = tls::quic_client(vec![edge_ca.clone()], None, mycel_tunnel::ALPN_ENROLL).unwrap();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint
+        .connect_with(client, edge, "edge.test")
+        .unwrap()
+        .await
+        .unwrap();
+    let chain = conn
+        .peer_identity()
+        .unwrap()
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .unwrap();
+    conn.close(0u32.into(), b"done");
+    *chain
+}
+
+/// The server certificate chain the edge's relay listener presents to a
+/// new connection with an edge client certificate.
+async fn relay_presented_chain(
+    relay: SocketAddr,
+    edge_ca: &pki::Ca,
+) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let (key, csr) = pki::new_key("relay test").unwrap();
+    let identity = (
+        pki::certs_from_pem(&edge_ca.issue_local_relay_client(&csr).unwrap()).unwrap(),
+        pki::key_from_pem(&key).unwrap(),
+    );
+    let client = tls::relay_client(vec![edge_ca.cert_der().clone()], identity).unwrap();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = endpoint
+        .connect_with(client, relay, "edge.test")
+        .unwrap()
+        .await
+        .unwrap();
+    let chain = conn
+        .peer_identity()
+        .unwrap()
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .unwrap();
+    conn.close(0u32.into(), b"done");
+    *chain
+}
+
+/// A server certificate due for renewal is renewed when the edge starts,
+/// by the store in this process: on the same key, for the same names, in
+/// `edge.pem`, and presented to new connections with the edge CA after it,
+/// by the tunnel listener and the relay listener bound before. Agents
+/// enroll and serve through the renewed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn renews_a_due_server_certificate_on_its_key() {
+    let dir = TempDir::new();
+    let (mut config, store) = init_edge(&dir.join("edge")).await;
+    let mut relay: mycel::config::RelayConfig = toml::from_str("").unwrap();
+    let relay_addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    relay.listen = Some(relay_addr);
+    config.relay = Some(relay);
+    let state = config.state();
+    let key_path = dir.join("edge").join("edge.key");
+    let key_pem = std::fs::read_to_string(&key_path).unwrap();
+    let (_, key) = state.server_identity().unwrap();
+    let cas = store.cas().await.unwrap().unwrap();
+    let names = vec!["edge.test".to_owned()];
+    let csr = pki::csr_for_key(&key, "test").unwrap();
+    let short = cas
+        .edge
+        .issue_server_for_csr_days(&csr, &names, 10)
+        .unwrap();
+    state.replace_server_cert(&short).unwrap();
+    let short = pki::certs_from_pem(&short).unwrap().remove(0);
+    let (tunnel, token) = tunnel_site(&store).await;
+
+    let edge = mycel::Edge::start(&config, store.clone()).await.unwrap();
+    let edge_addr = edge.tunnel_addr.unwrap();
+    assert_eq!(edge.relay_addr(), Some(relay_addr));
+    let mut renewed = short.clone();
+    wait_for("the renewed server certificate in edge.pem", || {
+        renewed = state.server_chain().unwrap().remove(0);
+        renewed != short
+    })
+    .await;
+    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_pem);
+    assert!(pki::same_key(&short, &renewed));
+    assert_eq!(pki::dns_names(&renewed), names);
+    let left = pki::not_after(&renewed).unwrap() - mycel::store::now();
+    assert!(left > 700 * 86_400, "{left} s left");
+
+    // Taken by the listener right after the file is written.
+    let edge_ca = cas.edge.cert_der().clone();
+    let mut chain = Vec::new();
+    for _ in 0..200 {
+        chain = presented_chain(edge_addr, &edge_ca).await;
+        if chain[0] == renewed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(chain, vec![renewed.clone(), edge_ca.clone()]);
+    // The relay listener shares it.
+    let relay_chain = relay_presented_chain(relay_addr, &cas.edge).await;
+    assert_eq!(relay_chain, vec![renewed, edge_ca]);
+
+    let creds = dir.join("hypha");
+    let edge_ca = std::fs::read_to_string(state.edge_ca_path()).unwrap();
+    let id = credentials::enroll(
+        &edge_addr.to_string(),
+        "edge.test",
+        &edge_ca,
+        &token,
+        &creds,
+    )
+    .await
+    .unwrap();
+    assert_eq!(id, tunnel.id);
+    let origin = origin().await;
+    let agent = hypha::Agent::start(&hypha_config(&creds, edge_addr, origin)).unwrap();
+    wait_for("two agent sessions", || edge.sessions(tunnel.id) == 2).await;
+    let client: TestClient = Client::builder(TokioExecutor::new()).build_http();
+    let (status, _, body) = call(
+        &client,
+        edge.http_addr,
+        "GET",
+        "app.test",
+        "/x",
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "hello /x");
+
+    agent.shutdown().await;
+    edge.shutdown().await;
+}
