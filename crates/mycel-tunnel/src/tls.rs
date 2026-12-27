@@ -15,8 +15,8 @@ use rustls::{
     crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
     server::{
-        NoServerSessionStorage, VerifierBuilderError, WebPkiClientVerifier,
-        danger::ClientCertVerifier,
+        ClientHello, NoServerSessionStorage, ResolvesServerCert, VerifierBuilderError,
+        WebPkiClientVerifier, danger::ClientCertVerifier,
     },
     sign::{CertifiedKey, SingleCertAndKey},
 };
@@ -84,6 +84,18 @@ pub fn quic_server(
     key: PrivateKeyDer<'static>,
     client_roots: Vec<CertificateDer<'static>>,
 ) -> Result<quinn::ServerConfig, TlsError> {
+    quic_server_with(
+        Arc::new(ServerIdentity::new(cert_chain, key)?),
+        client_roots,
+    )
+}
+
+/// [`quic_server`] with a server certificate that can be replaced while
+/// the config is in use (renewal): each handshake presents the current one.
+pub fn quic_server_with(
+    identity: Arc<ServerIdentity>,
+    client_roots: Vec<CertificateDer<'static>>,
+) -> Result<quinn::ServerConfig, TlsError> {
     let provider = provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots(client_roots)?),
@@ -91,7 +103,7 @@ pub fn quic_server(
     )
     .allow_unauthenticated()
     .build()?;
-    let mut tls = server_tls(provider, verifier, cert_chain, key)?;
+    let mut tls = server_tls(provider, verifier, identity)?;
     tls.alpn_protocols = vec![ALPN_TUNNEL.to_vec(), ALPN_ENROLL.to_vec()];
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport(MAX_STREAMS));
@@ -104,16 +116,59 @@ pub fn quic_server(
 fn server_tls(
     provider: Arc<CryptoProvider>,
     verifier: Arc<dyn ClientCertVerifier>,
-    cert_chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
+    identity: Arc<ServerIdentity>,
 ) -> Result<rustls::ServerConfig, TlsError> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(cert_chain, key)?;
+        .with_cert_resolver(identity);
     tls.session_storage = Arc::new(NoServerSessionStorage {});
     tls.send_tls13_tickets = 0;
     Ok(tls)
+}
+
+/// An edge's server certificate chain and key, replaceable while listeners
+/// use it (renewal): a handshake takes the one current then, connections
+/// already up keep theirs.
+#[derive(Debug)]
+pub struct ServerIdentity {
+    current: RwLock<Arc<CertifiedKey>>,
+}
+
+impl ServerIdentity {
+    /// Fails when the key does not load or does not match the certificate.
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, TlsError> {
+        Ok(Self {
+            current: RwLock::new(Arc::new(CertifiedKey::from_der(chain, key, &provider())?)),
+        })
+    }
+
+    /// Replaces the chain and key for the handshakes from now on. Fails
+    /// (and keeps the current one) when the key does not load or does not
+    /// match the certificate.
+    pub fn set(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<(), TlsError> {
+        let next = Arc::new(CertifiedKey::from_der(chain, key, &provider())?);
+        *self.current.write().unwrap() = next;
+        Ok(())
+    }
+
+    /// The current chain, end-entity certificate first.
+    pub fn chain(&self) -> Vec<CertificateDer<'static>> {
+        self.current.read().unwrap().cert.clone()
+    }
+}
+
+impl ResolvesServerCert for ServerIdentity {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.read().unwrap().clone())
+    }
 }
 
 /// The agent's QUIC client for `alpn`. `edge_roots` are the CAs the edge's
@@ -237,6 +292,33 @@ pub fn verify_client(
     Ok(())
 }
 
+/// Checks an edge server certificate the way agents do (chained to `roots`,
+/// made for server auth, valid now), for any name, outside a handshake: an
+/// edge checks a renewed certificate before it uses it.
+pub fn verify_server(
+    roots: Vec<CertificateDer<'static>>,
+    chain: &[CertificateDer<'_>],
+) -> Result<(), TlsError> {
+    let provider = provider();
+    let verifier = EdgeVerifier {
+        trust: Trust::Roots(
+            WebPkiServerVerifier::builder_with_provider(
+                Arc::new(self::roots(roots)?),
+                provider.clone(),
+            )
+            .build()?,
+        ),
+        check_name: false,
+        provider,
+    };
+    let (leaf, intermediates) = chain
+        .split_first()
+        .ok_or(rustls::Error::NoCertificatesPresented)?;
+    let name = ServerName::try_from("edge.invalid").expect("a valid DNS name");
+    verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now())?;
+    Ok(())
+}
+
 fn client_config(
     trust: EdgeTrust,
     check_name: bool,
@@ -296,9 +378,18 @@ pub fn relay_server(
     key: PrivateKeyDer<'static>,
     edge_roots: Vec<CertificateDer<'static>>,
 ) -> Result<quinn::ServerConfig, TlsError> {
+    relay_server_with(Arc::new(ServerIdentity::new(cert_chain, key)?), edge_roots)
+}
+
+/// [`relay_server`] with a server certificate that can be replaced while
+/// the config is in use, see [`ServerIdentity`].
+pub fn relay_server_with(
+    identity: Arc<ServerIdentity>,
+    edge_roots: Vec<CertificateDer<'static>>,
+) -> Result<quinn::ServerConfig, TlsError> {
     let provider = provider();
     let verifier = relay_client_verifier(edge_roots, provider.clone())?;
-    let mut tls = server_tls(provider, verifier, cert_chain, key)?;
+    let mut tls = server_tls(provider, verifier, identity)?;
     tls.alpn_protocols = vec![ALPN_RELAY.to_vec()];
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport(MAX_RELAY_STREAMS));
@@ -624,13 +715,12 @@ mod tests {
         )
         .build()
         .unwrap();
-        let server = server_tls(
-            provider(),
-            client_verifier,
+        let identity = ServerIdentity::new(
             pki::certs_from_pem(&cert).unwrap(),
             pki::key_from_pem(&key).unwrap(),
         )
         .unwrap();
+        let server = server_tls(provider(), client_verifier, Arc::new(identity)).unwrap();
         // A client that resumes when it can.
         let client = Arc::new(
             rustls::ClientConfig::builder_with_provider(provider())
@@ -652,6 +742,95 @@ mod tests {
         let resuming = Arc::new(resuming);
         assert_eq!(handshake(&client, &resuming), HandshakeKind::Full);
         assert_eq!(handshake(&client, &resuming), HandshakeKind::Resumed);
+    }
+
+    /// A connection between `client` and `server` after its handshake:
+    /// (client side, server side).
+    fn connect(
+        client: &Arc<rustls::ClientConfig>,
+        server: &Arc<rustls::ServerConfig>,
+    ) -> (rustls::Connection, rustls::Connection) {
+        let name = ServerName::try_from("edge.test").unwrap();
+        let mut client =
+            rustls::Connection::from(rustls::ClientConnection::new(client.clone(), name).unwrap());
+        let mut server =
+            rustls::Connection::from(rustls::ServerConnection::new(server.clone()).unwrap());
+        while client.is_handshaking() || server.is_handshaking() {
+            pump(&mut client, &mut server);
+            pump(&mut server, &mut client);
+        }
+        (client, server)
+    }
+
+    /// A replaced server certificate reaches the handshakes after it; a
+    /// connection made before keeps working.
+    #[test]
+    fn a_replaced_server_certificate_reaches_new_handshakes_only() {
+        use std::io::{Read, Write};
+
+        let edge_ca = Ca::generate("test edge CA").unwrap();
+        let names = ["edge.test".to_owned()];
+        let (cert, key) = edge_ca.issue_server_for_days(&names, 10).unwrap();
+        let key = pki::key_from_pem(&key).unwrap();
+        let old = pki::certs_from_pem(&cert).unwrap();
+        let identity = Arc::new(ServerIdentity::new(old.clone(), key.clone_key()).unwrap());
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots(vec![edge_ca.cert_der().clone()]).unwrap()),
+            provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let server = Arc::new(server_tls(provider(), client_verifier, identity.clone()).unwrap());
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots(vec![edge_ca.cert_der().clone()]).unwrap())
+                .with_no_client_auth(),
+        );
+        let (mut first, mut first_server) = connect(&client, &server);
+        assert_eq!(first.peer_certificates().unwrap()[0], old[0]);
+
+        // Renewed on the same key.
+        let csr = pki::csr_for_key(&key, "edge").unwrap();
+        let renewed = edge_ca.issue_server_for_csr(&csr, &names).unwrap();
+        let renewed = pki::certs_from_pem(&renewed).unwrap();
+        identity.set(renewed.clone(), key.clone_key()).unwrap();
+        assert_eq!(identity.chain(), renewed);
+        let (second, _) = connect(&client, &server);
+        assert_eq!(second.peer_certificates().unwrap()[0], renewed[0]);
+
+        first.writer().write_all(b"ping").unwrap();
+        pump(&mut first, &mut first_server);
+        let mut got = [0; 4];
+        first_server.reader().read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ping");
+
+        // What an edge checks before it takes a renewed certificate.
+        let ca = vec![edge_ca.cert_der().clone()];
+        verify_server(ca.clone(), &renewed).unwrap();
+        let other_ca = Ca::generate("another CA").unwrap();
+        let foreign = other_ca.issue_server(&names).unwrap().0;
+        assert!(verify_server(ca.clone(), &pki::certs_from_pem(&foreign).unwrap()).is_err());
+        let (_, csr) = pki::new_key("edge").unwrap();
+        let client = edge_ca
+            .issue_edge_client(&csr, uuid::Uuid::new_v4())
+            .unwrap();
+        let client = pki::certs_from_pem(&client).unwrap();
+        assert!(
+            verify_server(ca.clone(), &client).is_err(),
+            "no server auth"
+        );
+        let expired = edge_ca.issue_server_for_csr_days(&csr, &names, -1).unwrap();
+        assert!(verify_server(ca.clone(), &pki::certs_from_pem(&expired).unwrap()).is_err());
+        assert!(verify_server(ca, &[]).is_err());
+
+        // A certificate on another key: refused, the current one stays.
+        let (other, _) = edge_ca.issue_server(&names).unwrap();
+        let other = pki::certs_from_pem(&other).unwrap();
+        assert!(identity.set(other, key).is_err());
+        assert_eq!(identity.chain(), renewed);
     }
 
     #[test]

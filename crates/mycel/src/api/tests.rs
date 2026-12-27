@@ -599,7 +599,15 @@ async fn edges_need_their_certificate() {
         let (status, _) = call(&router, caller, token, Method::GET, "/v1/edge/me", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    let (status, _) = call(&router, stranger, None, Method::GET, "/v1/edge/me", None).await;
+    let (status, _) = call(
+        &router,
+        stranger.clone(),
+        None,
+        Method::GET,
+        "/v1/edge/me",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // A full sync at once; then nothing within the wait.
@@ -838,6 +846,78 @@ async fn edges_need_their_certificate() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    // The server certificate is renewed on the enrolled key for the
+    // enrolled names; the request cannot name others or come from anyone
+    // but the edge.
+    let server_renew = json!({"csr_pem": pki::csr_to_pem(&server_csr)});
+    let (status, renewed) = call(
+        &router,
+        edge.clone(),
+        None,
+        Method::POST,
+        "/v1/edge/server-renew",
+        Some(server_renew.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let renewed = pki::certs_from_pem(renewed["server_cert_pem"].as_str().unwrap())
+        .unwrap()
+        .remove(0);
+    let enrolled_server = pki::certs_from_pem(enrolled["server_cert_pem"].as_str().unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(pki::dns_names(&renewed), ["pop-c.edge.test"]);
+    assert!(pki::same_key(&renewed, &enrolled_server));
+    let (_, me) = call(
+        &router,
+        edge.clone(),
+        None,
+        Method::GET,
+        "/v1/edge/me",
+        None,
+    )
+    .await;
+    assert_eq!(
+        me["server_cert_not_after"],
+        pki::not_after(&renewed).unwrap()
+    );
+    let (status, _) = call(
+        &router,
+        edge.clone(),
+        None,
+        Method::POST,
+        "/v1/edge/server-renew",
+        Some(json!({
+            "csr_pem": pki::csr_to_pem(&server_csr),
+            "server_names": ["evil.test"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (caller, token) in [(REMOTE, Some(admin.as_str())), (Caller::Local, None)] {
+        let (status, _) = call(
+            &router,
+            caller,
+            token,
+            Method::POST,
+            "/v1/edge/server-renew",
+            Some(server_renew.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _) = call(
+        &router,
+        stranger.clone(),
+        None,
+        Method::POST,
+        "/v1/edge/server-renew",
+        Some(server_renew.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     let (status, _) = call(
         &router,
         edge.clone(),
@@ -858,6 +938,16 @@ async fn edges_need_their_certificate() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &router,
+        edge.clone(),
+        None,
+        Method::POST,
+        "/v1/edge/server-renew",
+        Some(server_renew),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = call(&router, edge, None, Method::GET, "/v1/edge/me", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }

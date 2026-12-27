@@ -1,6 +1,7 @@
 //! A remote edge's link to the Mycel API (`role = "edge"`): enrollment,
 //! config sync (long-poll), relayed agent enrollments and certificate
-//! renewals, session reports and the renewal of its own client certificate.
+//! renewals, session reports and the renewal of its own client and server
+//! certificates.
 //! Every call but the enrollment authenticates with the client certificate
 //! (mTLS).
 
@@ -24,8 +25,8 @@ use crate::{
     store::{EdgeNode, EnrolledEdge},
     sync::{
         AgentEnrollRequest, AgentEnrolled, AgentRenewRequest, EdgeEnrollRequest, ListenerReport,
-        MeshReport, RenewRequest, Renewed, SessionInfo, SessionReport, StatsReport, SyncEdge,
-        SyncUpdate,
+        MeshReport, RenewRequest, Renewed, ServerRenewRequest, ServerRenewed, SessionInfo,
+        SessionReport, StatsReport, SyncEdge, SyncUpdate,
     },
 };
 
@@ -298,6 +299,19 @@ impl RemoteApi {
         let tls = tls_config(self.extra_ca.as_deref(), Some(self.state.node_identity()?))?;
         *self.tls.write().unwrap() = Arc::new(tls);
         Ok(true)
+    }
+
+    /// A new server certificate on the key of `csr_der`, for the names
+    /// this edge enrolled with, as PEM. An API without the route answers
+    /// 404 or 405.
+    pub async fn renew_server(&self, csr_der: &[u8]) -> Result<String, RemoteError> {
+        let request = ServerRenewRequest {
+            csr_pem: pki::csr_to_pem(csr_der),
+        };
+        let renewed: ServerRenewed = self
+            .call_some(Method::POST, "/v1/edge/server-renew", Some(&request))
+            .await?;
+        Ok(renewed.server_cert_pem)
     }
 }
 

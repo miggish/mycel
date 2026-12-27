@@ -410,6 +410,19 @@ pub struct Renewed {
     pub node_cert_pem: String,
 }
 
+/// `POST /v1/edge/server-renew`: a new server certificate on the key of
+/// `csr_pem`, for the names the edge enrolled with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerRenewRequest {
+    pub csr_pem: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerRenewed {
+    pub server_cert_pem: String,
+}
+
 /// `POST /v1/edge/agent-enrollments`: an agent's enrollment, relayed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

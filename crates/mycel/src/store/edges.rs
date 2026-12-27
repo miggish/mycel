@@ -44,6 +44,10 @@ pub struct EdgeNode {
     pub version_acked: Option<i64>,
     /// Expiry of its client certificate.
     pub cert_not_after: Option<i64>,
+    /// Expiry of its tunnel server certificate as the API last signed it;
+    /// `None` for edges enrolled before the API recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cert_not_after: Option<i64>,
     /// Unused, unexpired enrollment tokens.
     pub pending_enrollments: u64,
     /// Agent sessions it reported (filled in by the API).
@@ -117,6 +121,7 @@ impl Store {
             cert_sha256: Set(None),
             prev_cert_sha256: Set(None),
             cert_not_after: Set(None),
+            server_cert_not_after: Set(None),
         }
         .insert(&*write)
         .await?;
@@ -184,6 +189,7 @@ impl Store {
             ca.issue_server_for_csr(server_csr_der, server_names)
         })?;
         let (sha256, not_after) = fingerprint(&node_cert_pem)?;
+        let (_, server_not_after) = fingerprint(&server_cert_pem)?;
         edge_enrollment::Entity::delete_many()
             .filter(
                 edge_enrollment::Column::TokenSha256
@@ -199,6 +205,7 @@ impl Store {
         // A new enrollment replaces the machine: no grace for the old one.
         active.prev_cert_sha256 = Set(None);
         active.cert_not_after = Set(Some(not_after));
+        active.server_cert_not_after = Set(Some(server_not_after));
         let model = active.update(&*write).await?;
         let edge = assemble(&*write, model).await?;
         write.commit().await?;
@@ -249,6 +256,36 @@ impl Store {
         active.prev_cert_sha256 = Set(Some(presented_sha256.to_owned()));
         active.cert_sha256 = Set(Some(sha256));
         active.cert_not_after = Set(Some(not_after));
+        active.update(&*write).await?;
+        write.commit().await?;
+        Ok(cert_pem)
+    }
+
+    /// A new tunnel server certificate for an edge on the key of `csr_der`
+    /// (an edge renews on the key it has; the API does not check that).
+    /// The names are the ones stored at enrollment, never names from the
+    /// caller.
+    pub async fn renew_edge_server_cert(
+        &self,
+        id: Uuid,
+        csr_der: &[u8],
+    ) -> Result<String, StoreError> {
+        let cas = self.cas().await?.ok_or_else(no_cas)?;
+        let write = self.begin_write().await?;
+        let model = edge::Entity::find_by_id(id)
+            .one(&*write)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("no such edge".into()))?;
+        let names: Vec<String> = serde_json::from_str(&model.server_names).unwrap_or_default();
+        if names.is_empty() {
+            return Err(StoreError::Invalid(
+                "edge has no server names: enroll it again".into(),
+            ));
+        }
+        let cert_pem = sign(&cas.edge, |ca| ca.issue_server_for_csr(csr_der, &names))?;
+        let (_, not_after) = fingerprint(&cert_pem)?;
+        let mut active: edge::ActiveModel = model.into();
+        active.server_cert_not_after = Set(Some(not_after));
         active.update(&*write).await?;
         write.commit().await?;
         Ok(cert_pem)
@@ -436,6 +473,7 @@ async fn assemble(db: &impl ConnectionTrait, m: edge::Model) -> Result<EdgeNode,
         last_seen_at: m.last_seen_at,
         version_acked: m.version_acked,
         cert_not_after: m.cert_not_after,
+        server_cert_not_after: m.server_cert_not_after,
         pending_enrollments: pending,
         sessions: None,
         mesh: mesh.map(to_sync_mesh),
@@ -557,6 +595,64 @@ mod tests {
             assert!(store.list_edges().await.unwrap().is_empty());
             assert!(matches!(
                 store.get_edge(&Key::Id(edge.id)).await,
+                Err(StoreError::NotFound(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn renew_edge_server_cert() {
+        for test in testing::all().await {
+            let store = &test.store;
+            let (edge, enrollment) = store.create_edge("pop-s").await.unwrap();
+            assert_eq!(edge.server_cert_not_after, None);
+            let (_, node_csr) = pki::new_key("edge").unwrap();
+            let (_, server_csr) = pki::new_key("edge").unwrap();
+            let names = vec!["pop-s.edge.test".to_owned(), "pop-s2.edge.test".to_owned()];
+            store.init_cas().await.unwrap();
+            // No server names before enrollment.
+            assert!(matches!(
+                store.renew_edge_server_cert(edge.id, &server_csr).await,
+                Err(StoreError::Invalid(_))
+            ));
+            let enrolled = store
+                .enroll_edge(&enrollment.token, &node_csr, &server_csr, &names)
+                .await
+                .unwrap();
+            let first = pki::certs_from_pem(&enrolled.server_cert_pem)
+                .unwrap()
+                .remove(0);
+            let first_expiry = pki::not_after(&first).unwrap();
+            assert_eq!(enrolled.edge.server_cert_not_after, Some(first_expiry));
+            let stored = store.get_edge(&Key::Id(edge.id)).await.unwrap();
+            assert_eq!(stored.server_cert_not_after, Some(first_expiry));
+
+            let renewed = store
+                .renew_edge_server_cert(edge.id, &server_csr)
+                .await
+                .unwrap();
+            let renewed = pki::certs_from_pem(&renewed).unwrap().remove(0);
+            assert_eq!(pki::dns_names(&renewed), names);
+            assert!(pki::same_key(&first, &renewed));
+            let renewed_expiry = pki::not_after(&renewed).unwrap();
+            assert!(renewed_expiry >= first_expiry);
+            let stored = store.get_edge(&Key::Id(edge.id)).await.unwrap();
+            assert_eq!(stored.server_cert_not_after, Some(renewed_expiry));
+
+            assert!(matches!(
+                store.renew_edge_server_cert(edge.id, b"junk").await,
+                Err(StoreError::Invalid(_))
+            ));
+            assert!(matches!(
+                store
+                    .renew_edge_server_cert(Uuid::new_v4(), &server_csr)
+                    .await,
+                Err(StoreError::NotFound(_))
+            ));
+
+            store.delete_edge(&Key::Id(edge.id)).await.unwrap();
+            assert!(matches!(
+                store.renew_edge_server_cert(edge.id, &server_csr).await,
                 Err(StoreError::NotFound(_))
             ));
         }

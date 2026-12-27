@@ -230,6 +230,10 @@ certificate, and agents check it when they connect. Repeat the flag for more
 names; the first one is written to `server-name` in the state directory. On a node that
 serves no agents (`role = "api"`), leave `--server-name` out: then only the CAs are created.
 
+The server certificate is valid for 825 days. mycel renews it from the edge CA in the store, on
+the same key and for the same names, once it is about 90 days old (less than 735 days left); it
+checks at start and every 12 hours, and the listeners use the new certificate without a restart.
+
 The CAs are stored in the store. The state directory gets:
 
 | File | |
@@ -465,11 +469,13 @@ again whenever it opens it: at start, and for `mycel check` or a command while n
 on the local socket.
 
 The command reverts only migrations with a verified down migration, in one transaction. The
-oldest it reaches is `m0025_fallbacks_access_rules`, by reverting `m0026_owners_events`; for
-anything older, restore the copy. Reverting `m0026_owners_events` drops the owner limits and the
-events feed, and frozen owners become active; paused owners stay paused. Once the store is
-migrated up again, every events cursor from before has expired (`410`): followers get a cursor
-with `after=head`, read the state again and go on from that cursor.
+oldest it reaches is `m0025_fallbacks_access_rules`, by reverting `m0027_edge_server_cert` and
+`m0026_owners_events`; for anything older, restore the copy. Reverting `m0027_edge_server_cert`
+forgets when the edges' server certificates expire; the API learns it again at their next renewal.
+Reverting `m0026_owners_events` drops the owner limits and the events feed, and frozen owners
+become active; paused owners stay paused. Once the store is migrated up again, every events
+cursor from before has expired (`410`): followers get a cursor with `after=head`, read the state
+again and go on from that cursor.
 
 A store in use is not reverted. A running mycel holds its store: SQLite with a shared `flock` on
 `<db file>.lock` next to the database (`mycel.db.lock` in the state directory), Postgres with a

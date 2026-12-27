@@ -938,19 +938,25 @@ fn targets(own_pop: &str, edges: &[SyncEdge], addressing: &Addressing) -> BTreeM
 }
 
 /// The relay's server side: the edge's server certificate, and client
-/// certificates from the edge CA only.
+/// certificates from the edge CA only. `identity` is the one the tunnel
+/// listener presents (renewals reach both); without it (no server
+/// certificate at start) the files in `state` are read now.
 pub(crate) fn server_config(
+    identity: Option<&Arc<tls::ServerIdentity>>,
     state: &State,
     snapshot: &Snapshot,
 ) -> Result<quinn::ServerConfig, String> {
     let cas = snapshot
         .cas()
         .ok_or("no CAs yet (`mycel ca init`, or the first sync)")?;
+    let roots = pki::certs_from_pem(&cas.edge_ca_pem).map_err(|err| err.to_string())?;
+    if let Some(identity) = identity {
+        return tls::relay_server_with(identity.clone(), roots).map_err(|err| err.to_string());
+    }
     if !state.has_server_identity() {
         return Err("no server certificate (`mycel ca init` or `mycel edge enroll`)".into());
     }
     let (chain, key) = state.server_identity().map_err(|err| err.to_string())?;
-    let roots = pki::certs_from_pem(&cas.edge_ca_pem).map_err(|err| err.to_string())?;
     tls::relay_server(chain, key, roots).map_err(|err| err.to_string())
 }
 
@@ -1080,7 +1086,11 @@ pub(crate) async fn run(ctx: Arc<Ctx>, relay: Arc<Relay>) {
         let ifindex = (!relay.seam()).then(|| read_ifindex(&ifindex_path(&relay.config.interface)));
         let endpoint = match own_addr(&relay, &mesh, ifindex.as_ref()) {
             Ok(wanted) => endpoint_at(&relay, wanted, || {
-                server_config(&ctx.state, &ctx.live.current())
+                server_config(
+                    ctx.server_identity.as_ref(),
+                    &ctx.state,
+                    &ctx.live.current(),
+                )
             }),
             Err(problem) => {
                 relay.unbind(b"relay address gone");

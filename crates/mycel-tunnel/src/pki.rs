@@ -29,8 +29,12 @@ pub const LOCAL_RELAY_URI: &str = "urn:mycel:relay:local";
 
 /// Lifetime of a CA certificate.
 pub const CA_DAYS: i64 = 3650;
-/// Lifetime of an edge server certificate.
+/// Lifetime of an edge server certificate (never past its CA's).
 pub const SERVER_DAYS: i64 = 825;
+/// An edge renews its server certificate when less than this is left:
+/// about 90 days after it was issued, so the renewal runs regularly while
+/// an edge cut off from the API keeps serving tunnels for years.
+pub const SERVER_RENEW_DAYS: i64 = 735;
 /// Lifetime of an agent client certificate.
 pub const CLIENT_DAYS: i64 = 90;
 /// An agent renews its client certificate over its connection when less
@@ -109,7 +113,17 @@ impl Ca {
 
     /// A server certificate and its new key for the given DNS names, as PEM.
     pub fn issue_server(&self, names: &[String]) -> Result<(String, String), PkiError> {
-        let params = server_params(names)?;
+        self.issue_server_for_days(names, SERVER_DAYS)
+    }
+
+    /// [`Ca::issue_server`] valid for `days` instead of [`SERVER_DAYS`]
+    /// (tests and tools).
+    pub fn issue_server_for_days(
+        &self,
+        names: &[String],
+        days: i64,
+    ) -> Result<(String, String), PkiError> {
+        let params = self.server_params(names, days)?;
         let key = KeyPair::generate()?;
         let cert = params.signed_by(&key, &self.issuer)?;
         Ok((cert.pem(), key.serialize_pem()))
@@ -123,9 +137,37 @@ impl Ca {
         csr_der: &[u8],
         names: &[String],
     ) -> Result<String, PkiError> {
+        self.issue_server_for_csr_days(csr_der, names, SERVER_DAYS)
+    }
+
+    /// [`Ca::issue_server_for_csr`] valid for `days` instead of
+    /// [`SERVER_DAYS`] (tests and tools).
+    pub fn issue_server_for_csr_days(
+        &self,
+        csr_der: &[u8],
+        names: &[String],
+        days: i64,
+    ) -> Result<String, PkiError> {
         let csr = parse_csr(csr_der)?;
-        let params = server_params(names)?;
+        let params = self.server_params(names, days)?;
         Ok(params.signed_by(&csr.public_key, &self.issuer)?.pem())
+    }
+
+    /// A server certificate for `names` (the first is the common name),
+    /// valid for `days` but never past this CA's own expiry.
+    fn server_params(&self, names: &[String], days: i64) -> Result<CertificateParams, PkiError> {
+        let mut params = CertificateParams::new(names.to_vec())?;
+        params.distinguished_name = name(names.first().map_or("mycel edge", String::as_str));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        set_validity(&mut params, days);
+        if let Some(ca_end) =
+            not_after(&self.cert_der).and_then(|at| OffsetDateTime::from_unix_timestamp(at).ok())
+        {
+            params.not_after = params.not_after.min(ca_end);
+        }
+        Ok(params)
     }
 
     /// A client certificate for edge node `edge_id`, for the Mycel API
@@ -184,17 +226,6 @@ impl Ca {
     }
 }
 
-/// A server certificate for `names` (the first is the common name).
-fn server_params(names: &[String]) -> Result<CertificateParams, PkiError> {
-    let mut params = CertificateParams::new(names.to_vec())?;
-    params.distinguished_name = name(names.first().map_or("mycel edge", String::as_str));
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.use_authority_key_identifier_extension = true;
-    set_validity(&mut params, SERVER_DAYS);
-    Ok(params)
-}
-
 /// A client certificate named `common_name`, its identity the URI SAN
 /// `uri`, valid for `days`.
 fn client_params(common_name: &str, uri: String, days: i64) -> Result<CertificateParams, PkiError> {
@@ -244,6 +275,12 @@ pub fn csr_matches_cert(csr_der: &[u8], cert: &CertificateDer<'_>) -> Result<boo
     Ok(public_key(cert).is_some_and(|key| key == csr.public_key.der_bytes()))
 }
 
+/// Whether `key` is the private key of `cert`.
+pub fn key_matches_cert(key: &PrivateKeyDer<'_>, cert: &CertificateDer<'_>) -> bool {
+    KeyPair::try_from(key)
+        .is_ok_and(|key| public_key(cert).is_some_and(|cert_key| cert_key == key.der_bytes()))
+}
+
 /// Whether two certificates are on the same key.
 pub fn same_key(a: &CertificateDer<'_>, b: &CertificateDer<'_>) -> bool {
     matches!((public_key(a), public_key(b)), (Some(a), Some(b)) if a == b)
@@ -283,6 +320,24 @@ fn uri_id(cert: &CertificateDer<'_>, prefix: &str) -> Option<Uuid> {
         GeneralName::URI(uri) => uri.strip_prefix(prefix)?.parse().ok(),
         _ => None,
     })
+}
+
+/// The DNS names in a certificate's subject alternative names, in order.
+pub fn dns_names(cert: &CertificateDer<'_>) -> Vec<String> {
+    let Ok((_, x509)) = x509_parser::parse_x509_certificate(cert) else {
+        return Vec::new();
+    };
+    let Ok(Some(san)) = x509.subject_alternative_name() else {
+        return Vec::new();
+    };
+    san.value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DNSName(dns) => Some((*dns).to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Unix seconds when a certificate expires.
@@ -385,7 +440,9 @@ mod tests {
         assert!(same_key(&cert, &renewed));
         assert!(not_after(&renewed) > not_after(&cert));
 
-        let (_, other) = new_agent_key().unwrap();
+        assert!(key_matches_cert(&key, &renewed));
+        let (other_key, other) = new_agent_key().unwrap();
+        assert!(!key_matches_cert(&key_from_pem(&other_key).unwrap(), &cert));
         assert!(!csr_matches_cert(&other, &cert).unwrap());
         let foreign = ca.issue_tunnel_client(&other, id).unwrap();
         assert!(!same_key(&cert, &foreign));
@@ -424,6 +481,31 @@ mod tests {
             .remove(0);
         assert_eq!(edge_id(&local), None, "never an edge at the API");
         assert_eq!(tunnel_id(&local), None);
+    }
+
+    /// A renewal of a server certificate: a CSR on its key, the names read
+    /// from it; never past the CA's expiry.
+    #[test]
+    fn server_cert_renewal_keeps_key_and_names() {
+        let ca = Ca::generate("test edge CA").unwrap();
+        let names = vec!["pop-a.edge.test".to_owned(), "edge.test".to_owned()];
+        let (cert, key) = ca.issue_server_for_days(&names, 10).unwrap();
+        let cert = certs_from_pem(&cert).unwrap().remove(0);
+        assert_eq!(dns_names(&cert), names);
+        let key = key_from_pem(&key).unwrap();
+        let csr = csr_for_key(&key, "mycel edge server").unwrap();
+        let renewed = ca.issue_server_for_csr(&csr, &dns_names(&cert)).unwrap();
+        let renewed = certs_from_pem(&renewed).unwrap().remove(0);
+        assert!(same_key(&cert, &renewed));
+        assert_eq!(dns_names(&renewed), names);
+        let left = not_after(&renewed).unwrap() - OffsetDateTime::now_utc().unix_timestamp();
+        assert!(left > SERVER_RENEW_DAYS * 86_400, "not due again at once");
+
+        let ca_end = not_after(ca.cert_der()).unwrap();
+        let long = ca.issue_server_for_days(&names, CA_DAYS + 100).unwrap().0;
+        let long = certs_from_pem(&long).unwrap().remove(0);
+        assert_eq!(not_after(&long), Some(ca_end), "clamped to the CA");
+        assert!(dns_names(&CertificateDer::from(vec![1, 2, 3])).is_empty());
     }
 
     #[test]

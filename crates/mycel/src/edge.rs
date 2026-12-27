@@ -41,7 +41,8 @@ const POLL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Session reports to the API at least this often.
 const REPORT_INTERVAL: Duration = Duration::from_secs(30);
-/// How often a remote edge checks whether its client certificate is due.
+/// How often an edge checks whether its certificates are due: a remote
+/// edge's client certificate and the server certificate.
 const RENEW_CHECK: Duration = Duration::from_secs(12 * 3600);
 /// Stats of a minute go out this long after it ended.
 const STATS_GRACE: Duration = Duration::from_secs(5);
@@ -69,6 +70,10 @@ pub(crate) struct Ctx {
     pub registry: Arc<Registry>,
     /// Off without CAs at start or without a server certificate.
     pub tunnels_on: bool,
+    /// The server certificate of the tunnel listener and the relay (with
+    /// the edge CA), replaced on renewal; `None` when there was none at
+    /// start.
+    pub server_identity: Option<Arc<tls::ServerIdentity>>,
     /// Clients for `http://` and `https://` origins, behind `[origins]`.
     pub origins: OriginClients,
     pub response_timeout: Duration,
@@ -402,6 +407,9 @@ impl Edge {
             .sync
             .as_ref()
             .ok_or_else(|| RemoteError::Other("role = \"edge\" needs a [sync] section".into()))?;
+        if let Err(err) = state.settle_node_key() {
+            warn!("cannot tidy up an interrupted client certificate renewal: {err}");
+        }
         let api = Arc::new(RemoteApi::new(sync, state.clone())?);
         let snapshot = match saved_config(&state) {
             Some(saved) if saved.full => {
@@ -424,18 +432,14 @@ impl Edge {
         let state = config.state();
         let listen_err = |addr| move |source| EdgeError::Listen { addr, source };
 
-        let tunnel_server = match snapshot.cas() {
+        let (server_identity, tunnel_server) = match snapshot.cas() {
             Some(cas) if state.has_server_identity() => {
-                let (mut chain, key) = state.server_identity()?;
-                // Agents with a tunnel token find the edge CA by its
-                // fingerprint in the chain.
-                for ca in pki::certs_from_pem(&cas.edge_ca_pem)? {
-                    if !chain.contains(&ca) {
-                        chain.push(ca);
-                    }
-                }
+                let (chain, key) = state.server_identity()?;
+                let chain = with_edge_ca(chain, &cas.edge_ca_pem)?;
+                let identity = Arc::new(tls::ServerIdentity::new(chain, key)?);
                 let roots = pki::certs_from_pem(&cas.tunnel_ca_pem)?;
-                Some(tls::quic_server(chain, key, roots)?)
+                let server = tls::quic_server_with(identity.clone(), roots)?;
+                (Some(identity), Some(server))
             }
             _ => {
                 warn!(
@@ -443,7 +447,7 @@ impl Edge {
                     "no CAs or no server certificate: tunnels are off until `mycel ca init` \
                      (or `mycel edge enroll`) and a restart"
                 );
-                None
+                (None, None)
             }
         };
         let mut endpoints = Vec::new();
@@ -490,7 +494,7 @@ impl Edge {
         if let Some(relay) = &relay
             && let Some(listen) = config.relay.as_ref().and_then(|r| r.listen)
         {
-            match relay::server_config(&state, &snapshot) {
+            match relay::server_config(server_identity.as_ref(), &state, &snapshot) {
                 Ok(server) => {
                     let endpoint = relay::bind(listen, server).map_err(listen_err(listen))?;
                     relay
@@ -554,6 +558,7 @@ impl Edge {
             live: Live::new(snapshot),
             registry: Arc::new(Registry::new(&config.pop)),
             tunnels_on: !endpoints.is_empty(),
+            server_identity,
             origins: OriginClients::new(&config.origins),
             response_timeout: config.response_timeout(),
             upgrades: visitor::Upgrades::new(&config.websockets),
@@ -602,11 +607,16 @@ impl Edge {
         tasks.push(tokio::spawn(crate::assets::follow(ctx.clone())));
         tasks.push(tokio::spawn(follow_geoip(access, geoip)));
         match remote {
-            None => tasks.push(tokio::spawn(follow_store(ctx.clone()))),
+            None => {
+                tasks.push(tokio::spawn(follow_store(ctx.clone())));
+                if ctx.server_identity.is_some() {
+                    tasks.push(tokio::spawn(renew(ctx.clone())));
+                }
+            }
             Some(api) => {
                 tasks.push(tokio::spawn(follow_api(ctx.clone(), api.clone())));
-                tasks.push(tokio::spawn(report_sessions(ctx.clone(), api.clone())));
-                tasks.push(tokio::spawn(renew(api)));
+                tasks.push(tokio::spawn(report_sessions(ctx.clone(), api)));
+                tasks.push(tokio::spawn(renew(ctx.clone())));
             }
         }
         for endpoint in &endpoints {
@@ -1172,16 +1182,191 @@ async fn report_stats(ctx: Arc<Ctx>) {
     }
 }
 
-/// Renews the edge's client certificate before it expires.
-async fn renew(api: Arc<RemoteApi>) {
+/// Renews this edge's certificates before they expire: a remote edge's
+/// client certificate for the API, then the server certificate (when there
+/// is one). Checks at start, then every [`RENEW_CHECK`].
+async fn renew(ctx: Arc<Ctx>) {
     loop {
-        match api.renew_if_due().await {
-            Ok(true) => info!("client certificate for the API renewed"),
-            Ok(false) => {}
-            Err(err) => warn!("cannot renew the client certificate for the API: {err}"),
+        if let Control::Remote(api) = &ctx.control {
+            match api.renew_if_due().await {
+                Ok(true) => info!("client certificate for the API renewed"),
+                Ok(false) => {}
+                Err(err) => warn!("cannot renew the client certificate for the API: {err}"),
+            }
+        }
+        if let Some(identity) = &ctx.server_identity {
+            renew_server(&ctx, identity).await;
         }
         tokio::time::sleep(RENEW_CHECK).await;
     }
+}
+
+/// Below this much time left, every failed server certificate renewal is
+/// a warning.
+const SERVER_RENEW_URGENT_SECS: i64 = 30 * 86_400;
+
+/// Why a server certificate renewal failed.
+#[derive(Debug, thiserror::Error)]
+enum ServerRenewError {
+    /// The API has no route for it (404 or 405): it is older than this
+    /// edge.
+    #[error("the API cannot renew server certificates yet (older than this edge)")]
+    Unsupported,
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for ServerRenewError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+fn server_renew_error(err: RemoteError) -> ServerRenewError {
+    match err.status() {
+        Some(http::StatusCode::NOT_FOUND | http::StatusCode::METHOD_NOT_ALLOWED) => {
+            ServerRenewError::Unsupported
+        }
+        _ => ServerRenewError::Failed(err.to_string()),
+    }
+}
+
+/// [`renew_server_cert`] with its outcome logged.
+async fn renew_server(ctx: &Ctx, identity: &tls::ServerIdentity) {
+    let now = crate::store::now();
+    match renew_server_cert(ctx, identity, now).await {
+        Ok(Some(not_after)) => info!(
+            not_after,
+            days = (not_after - now) / 86_400,
+            "server certificate renewed"
+        ),
+        Ok(None) => {}
+        Err(err) => {
+            let left = identity
+                .chain()
+                .first()
+                .and_then(pki::not_after)
+                .unwrap_or(0)
+                - now;
+            if renew_failure_is_quiet(&err, left) {
+                debug!("cannot renew the server certificate: {err}");
+            } else {
+                warn!(
+                    days_left = left / 86_400,
+                    "cannot renew the server certificate: {err}"
+                );
+            }
+        }
+    }
+}
+
+/// Whether a failed server certificate renewal is only logged at debug
+/// level: an API without the route, while there is time left.
+fn renew_failure_is_quiet(err: &ServerRenewError, secs_left: i64) -> bool {
+    matches!(err, ServerRenewError::Unsupported) && secs_left >= SERVER_RENEW_URGENT_SECS
+}
+
+/// Renews the server certificate on its key when it is due: the store
+/// here signs for the names in the current certificate, the API for the
+/// names this edge enrolled with. The new certificate is checked, written
+/// over `edge.pem`, then presented by the next handshakes of the tunnel
+/// listener and the relay; connections that are up keep theirs. Its expiry
+/// (Unix seconds) when it was renewed.
+async fn renew_server_cert(
+    ctx: &Ctx,
+    identity: &tls::ServerIdentity,
+    now: i64,
+) -> Result<Option<i64>, ServerRenewError> {
+    let edge_ca_pem = ctx
+        .live
+        .current()
+        .cas()
+        .map(|cas| cas.edge_ca_pem.clone())
+        .ok_or_else(|| "no edge CA".to_owned())?;
+    let roots = pki::certs_from_pem(&edge_ca_pem).map_err(|err| format!("edge CA: {err}"))?;
+    let (chain, key) = ctx.state.server_identity().map_err(|err| err.to_string())?;
+    let current = chain
+        .first()
+        .ok_or_else(|| "no certificate in edge.pem".to_owned())?;
+    if !server_renewal_due(current, &roots, now) {
+        return Ok(None);
+    }
+    let csr = pki::csr_for_key(&key, "mycel edge server").map_err(|err| err.to_string())?;
+    let pem = match &ctx.control {
+        Control::Store(store) => {
+            let cas = store
+                .cas()
+                .await
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| "no CAs in the store".to_owned())?;
+            cas.edge
+                .issue_server_for_csr(&csr, &pki::dns_names(current))
+                .map_err(|err| err.to_string())?
+        }
+        Control::Remote(api) => api.renew_server(&csr).await.map_err(server_renew_error)?,
+    };
+    let renewed = check_renewed(current, &pem, roots)?;
+    let not_after = pki::not_after(&renewed[0]).unwrap_or(0);
+    ctx.state
+        .replace_server_cert(&pem)
+        .map_err(|err| err.to_string())?;
+    let presented = with_edge_ca(renewed, &edge_ca_pem).map_err(|err| err.to_string())?;
+    if let Err(err) = identity.set(presented, key) {
+        tracing::error!(
+            "the renewed server certificate is in edge.pem but cannot be used: {err}; the \
+             listeners present the previous one until a restart"
+        );
+    }
+    Ok(Some(not_after))
+}
+
+/// Whether the server certificate `cert` is due for renewal: less than
+/// [`pki::SERVER_RENEW_DAYS`] left (or no expiry readable), unless it lasts
+/// as long as the edge CA (`roots`) already, as a renewal cannot end later.
+fn server_renewal_due(cert: &CertificateDer<'_>, roots: &[CertificateDer<'_>], now: i64) -> bool {
+    let Some(not_after) = pki::not_after(cert) else {
+        return true;
+    };
+    let ca_end = roots.iter().filter_map(pki::not_after).max();
+    not_after - now < pki::SERVER_RENEW_DAYS * 86_400 && ca_end.is_none_or(|end| not_after < end)
+}
+
+/// The chain of a renewed server certificate `pem` when it may replace
+/// `current`: it chains to the edge CA (`roots`), is made for server auth,
+/// is valid now, is on the same key and ends later.
+fn check_renewed(
+    current: &CertificateDer<'_>,
+    pem: &str,
+    roots: Vec<CertificateDer<'static>>,
+) -> Result<Vec<CertificateDer<'static>>, String> {
+    let chain = pki::certs_from_pem(pem)
+        .map_err(|err| format!("the renewed server certificate does not parse: {err}"))?;
+    tls::verify_server(roots, &chain)
+        .map_err(|err| format!("the renewed server certificate is not valid: {err}"))?;
+    let Some(leaf) = chain.first() else {
+        return Err("no renewed server certificate".into());
+    };
+    if !pki::same_key(current, leaf) {
+        return Err("the renewed server certificate is for another key".into());
+    }
+    if pki::not_after(leaf) <= pki::not_after(current) {
+        return Err("the renewed server certificate does not last longer".into());
+    }
+    Ok(chain)
+}
+
+/// `chain` with the edge CA appended: agents with a tunnel token find the
+/// edge CA by its fingerprint in the chain.
+fn with_edge_ca(
+    mut chain: Vec<CertificateDer<'static>>,
+    edge_ca_pem: &str,
+) -> Result<Vec<CertificateDer<'static>>, pki::PkiError> {
+    for ca in pki::certs_from_pem(edge_ca_pem)? {
+        if !chain.contains(&ca) {
+            chain.push(ca);
+        }
+    }
+    Ok(chain)
 }
 
 #[cfg(test)]
@@ -1234,6 +1419,114 @@ mod tests {
 
         assert!(settle_stats(&mut pending, Ok(())));
         assert_eq!(pending.len(), STATS_KEPT - 2);
+    }
+
+    fn first_cert(pem: &str) -> CertificateDer<'static> {
+        pki::certs_from_pem(pem).unwrap().remove(0)
+    }
+
+    /// A server certificate is due with less than `SERVER_RENEW_DAYS` left,
+    /// also once expired, but not while it ends with the edge CA.
+    #[test]
+    fn server_certificate_due_for_renewal() {
+        let ca = pki::Ca::generate("test edge CA").unwrap();
+        let roots = vec![ca.cert_der().clone()];
+        let names = ["edge.test".to_owned()];
+        let now = crate::store::now();
+        let fresh = first_cert(&ca.issue_server(&names).unwrap().0);
+        assert!(!server_renewal_due(&fresh, &roots, now));
+        let short = first_cert(&ca.issue_server_for_days(&names, 10).unwrap().0);
+        assert!(server_renewal_due(&short, &roots, now));
+        let expired = first_cert(&ca.issue_server_for_days(&names, -1).unwrap().0);
+        assert!(server_renewal_due(&expired, &roots, now));
+        // A day more and a day less than the threshold left.
+        let left = |days| {
+            let end = pki::not_after(&fresh).unwrap();
+            end - (pki::SERVER_RENEW_DAYS + days) * 86_400
+        };
+        assert!(!server_renewal_due(&fresh, &roots, left(1)));
+        assert!(server_renewal_due(&fresh, &roots, left(-1)));
+        assert!(server_renewal_due(
+            &CertificateDer::from(vec![1, 2, 3]),
+            &roots,
+            now
+        ));
+        // Ends with the CA: a renewal cannot do better.
+        let clamped = first_cert(&ca.issue_server_for_days(&names, 10_000).unwrap().0);
+        let ca_end = pki::not_after(ca.cert_der()).unwrap();
+        assert!(!server_renewal_due(&clamped, &roots, ca_end - 86_400));
+        assert!(server_renewal_due(&clamped, &[], ca_end - 86_400));
+    }
+
+    /// A renewed server certificate is taken only from the edge CA, for
+    /// server auth, valid, on the same key and lasting longer.
+    #[test]
+    fn renewed_server_certificate_is_checked() {
+        let ca = pki::Ca::generate("test edge CA").unwrap();
+        let roots = vec![ca.cert_der().clone()];
+        let names = ["edge.test".to_owned()];
+        let (current, key) = ca.issue_server_for_days(&names, 10).unwrap();
+        let current = first_cert(&current);
+        let csr = pki::csr_for_key(&pki::key_from_pem(&key).unwrap(), "edge").unwrap();
+
+        let good = ca.issue_server_for_csr(&csr, &names).unwrap();
+        let chain = check_renewed(&current, &good, roots.clone()).unwrap();
+        assert_eq!(chain, pki::certs_from_pem(&good).unwrap());
+
+        let other_ca = pki::Ca::generate("another CA").unwrap();
+        let foreign = other_ca.issue_server_for_csr(&csr, &names).unwrap();
+        assert!(check_renewed(&current, &foreign, roots.clone()).is_err());
+        let other_key = ca.issue_server(&names).unwrap().0;
+        let err = check_renewed(&current, &other_key, roots.clone()).unwrap_err();
+        assert!(err.contains("another key"), "{err}");
+        let expired = ca.issue_server_for_csr_days(&csr, &names, -1).unwrap();
+        assert!(check_renewed(&current, &expired, roots.clone()).is_err());
+        let shorter = ca.issue_server_for_csr_days(&csr, &names, 5).unwrap();
+        let err = check_renewed(&current, &shorter, roots.clone()).unwrap_err();
+        assert!(err.contains("longer"), "{err}");
+        let client = ca.issue_edge_client(&csr, Uuid::new_v4()).unwrap();
+        assert!(check_renewed(&current, &client, roots.clone()).is_err());
+        assert!(check_renewed(&current, "", roots).is_err());
+    }
+
+    /// The presented chain keeps the edge CA once, after the certificate.
+    #[test]
+    fn presented_chain_has_the_edge_ca() {
+        let ca = pki::Ca::generate("test edge CA").unwrap();
+        let leaf = pki::certs_from_pem(&ca.issue_server(&["edge.test".into()]).unwrap().0).unwrap();
+        let chain = with_edge_ca(leaf.clone(), ca.cert_pem()).unwrap();
+        assert_eq!(chain, vec![leaf[0].clone(), ca.cert_der().clone()]);
+        assert_eq!(with_edge_ca(chain.clone(), ca.cert_pem()).unwrap(), chain);
+    }
+
+    /// An API without the route is quiet until 30 days are left; any other
+    /// failure is a warning.
+    #[test]
+    fn server_renewal_failures_are_quiet_only_on_an_old_api() {
+        let plenty = 100 * 86_400;
+        let unsupported = ServerRenewError::Unsupported;
+        assert!(renew_failure_is_quiet(&unsupported, plenty));
+        assert!(!renew_failure_is_quiet(&unsupported, 29 * 86_400));
+        assert!(!renew_failure_is_quiet(&unsupported, -86_400));
+        let failed = ServerRenewError::Failed("down".into());
+        assert!(!renew_failure_is_quiet(&failed, plenty));
+
+        for status in [
+            http::StatusCode::NOT_FOUND,
+            http::StatusCode::METHOD_NOT_ALLOWED,
+        ] {
+            let err = server_renew_error(api_error(status));
+            assert!(matches!(err, ServerRenewError::Unsupported), "{status}");
+        }
+        for err in [
+            api_error(http::StatusCode::BAD_REQUEST),
+            api_error(http::StatusCode::UNAUTHORIZED),
+            api_error(http::StatusCode::SERVICE_UNAVAILABLE),
+            RemoteError::Other("connection refused".into()),
+        ] {
+            let err = server_renew_error(err);
+            assert!(matches!(err, ServerRenewError::Failed(_)), "{err}");
+        }
     }
 
     /// An `edge-config.json` that does not parse (damaged, or from another

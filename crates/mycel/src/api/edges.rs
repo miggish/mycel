@@ -18,7 +18,8 @@ use crate::{
     store::{EdgeNode, EnrolledEdge, Enrollment, Key, MeshNode},
     sync::{
         AgentEnrollRequest, AgentEnrolled, AgentRenewRequest, EdgeEnrollRequest, ListenerReport,
-        MeshReport, RenewRequest, Renewed, StatsReport, SyncQuery,
+        MeshReport, RenewRequest, Renewed, ServerRenewRequest, ServerRenewed, StatsReport,
+        SyncQuery,
     },
 };
 
@@ -160,6 +161,21 @@ pub(super) async fn edge_renew(
         .await?;
     info!(edge = %caller.edge.name, "edge client certificate renewed");
     Ok(Json(Renewed { node_cert_pem }))
+}
+
+/// `POST /v1/edge/server-renew`: a new tunnel server certificate on the
+/// key of the CSR, for the names stored at enrollment.
+pub(super) async fn edge_server_renew(
+    State(api): State<Api>,
+    Extension(caller): Extension<EdgeCaller>,
+    Body(request): Body<ServerRenewRequest>,
+) -> ApiResult<Json<ServerRenewed>> {
+    let server_cert_pem = api
+        .store
+        .renew_edge_server_cert(caller.edge.id, &csr(&request.csr_pem)?)
+        .await?;
+    info!(edge = %caller.edge.name, "edge server certificate renewed");
+    Ok(Json(ServerRenewed { server_cert_pem }))
 }
 
 pub(super) async fn edge_agent_enrollment(

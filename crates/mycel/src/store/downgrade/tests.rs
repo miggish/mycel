@@ -22,7 +22,7 @@ struct Seeded {
 }
 
 /// Paused owners (one with a reason), a frozen one, an active one with
-/// limits, and events.
+/// limits, an edge, and events.
 async fn seed(store: &Store) -> Seeded {
     let db = store.db();
     let web = testing::site_spec("web", &["web.example.com"], "http://10.0.0.1:80");
@@ -84,6 +84,7 @@ async fn seed(store: &Store) -> Seeded {
             .unwrap()
             .cursor,
     );
+    store.create_edge("pop").await.unwrap();
     let top = event::Entity::find()
         .order_by_desc(event::Column::Id)
         .one(db)
@@ -151,13 +152,14 @@ async fn migrations(db: &DatabaseConnection) -> Vec<String> {
     applied(db).await.unwrap()
 }
 
-/// The schema of a store migrated only to m0025, never opened.
-async fn m0025_schema(like: &TestDb) -> Vec<Vec<Option<String>>> {
+/// The schema of a store migrated only to migration number `last`, never
+/// opened.
+async fn schema_at(like: &TestDb, last: u32) -> Vec<Vec<Option<String>>> {
     let reference = match like.url.starts_with("sqlite:") {
         true => TestDb::sqlite(),
         false => TestDb::postgres().await.unwrap(),
     };
-    reference.migrate_to(25).await;
+    reference.migrate_to(last).await;
     let db = reference.connect().await;
     let schema = schema(&db).await;
     db.close().await.unwrap();
@@ -199,10 +201,11 @@ async fn reverts_m0026_to_the_m0025_schema() {
         let report = migrate_down(&test.url, "25", true).await.unwrap();
         assert_eq!(
             (report.from.as_str(), report.to.as_str()),
-            ("m0026_owners_events", "m0025_fallbacks_access_rules")
+            ("m0027_edge_server_cert", "m0025_fallbacks_access_rules")
         );
-        assert_eq!(report.revert.len(), 1);
-        assert_eq!(report.revert[0].migration, "m0026_owners_events");
+        assert_eq!(report.revert.len(), 2);
+        assert_eq!(report.revert[0].migration, "m0027_edge_server_cert");
+        assert_eq!(report.revert[1].migration, "m0026_owners_events");
         assert!(report.applied && !report.in_use);
 
         let db = test.connect().await;
@@ -217,12 +220,51 @@ async fn reverts_m0026_to_the_m0025_schema() {
         // comparison below has rows to compare.
         assert!(names("paused_owners") >= 2 && names("sites") >= 3);
         assert_eq!(names("owner_states") + names("events"), 0);
-        assert_eq!(reverted, m0025_schema(&test).await);
+        assert_eq!(reverted, schema_at(&test, 25).await);
         assert_eq!(paused_owners(&db).await, seeded.paused);
         assert_eq!(
             migrations(&db).await.last().unwrap(),
             "m0025_fallbacks_access_rules"
         );
+        db.close().await.unwrap();
+    }
+}
+
+/// Down to m0026 on a store with an edge: the schema of a store
+/// migrated only to m0026, the edge kept, m0026 the newest migration.
+#[tokio::test]
+async fn reverts_m0027_to_the_m0026_schema() {
+    for test in TestDb::all().await {
+        let store = test.open().await;
+        seed(&store).await;
+        drop(store);
+
+        let report = migrate_down(&test.url, "26", true).await.unwrap();
+        assert_eq!(
+            (report.from.as_str(), report.to.as_str()),
+            ("m0027_edge_server_cert", "m0026_owners_events")
+        );
+        assert_eq!(report.revert.len(), 1);
+        assert_eq!(report.revert[0].migration, "m0027_edge_server_cert");
+        assert!(report.applied && !report.in_use);
+
+        let db = test.connect().await;
+        let reverted = schema(&db).await;
+        assert!(
+            reverted
+                .iter()
+                .any(|row| row.iter().any(|value| value.as_deref() == Some("edges")))
+        );
+        assert_eq!(reverted, schema_at(&test, 26).await);
+        let edges = db
+            .query_all_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT name FROM edges",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(migrations(&db).await.last().unwrap(), "m0026_owners_events");
         db.close().await.unwrap();
     }
 }
@@ -317,13 +359,13 @@ async fn refuses_what_it_cannot_revert() {
             );
         }
 
-        let report = migrate_down(&test.url, "26", true).await.unwrap();
+        let report = migrate_down(&test.url, "27", true).await.unwrap();
         assert!(report.revert.is_empty() && !report.applied);
-        assert_eq!(report.from, "m0026_owners_events");
+        assert_eq!(report.from, "m0027_edge_server_cert");
 
         let db = test.connect().await;
         db.execute_unprepared(
-            "INSERT INTO mycel_migrations (version, applied_at) VALUES ('m0027_later', 1)",
+            "INSERT INTO mycel_migrations (version, applied_at) VALUES ('m0028_later', 1)",
         )
         .await
         .unwrap();
@@ -331,9 +373,9 @@ async fn refuses_what_it_cannot_revert() {
         assert!(matches!(err, StoreError::Conflict(_)), "{err}");
         assert!(
             err.to_string()
-                .contains("a newer mycel migrated this store (m0027_later)")
+                .contains("a newer mycel migrated this store (m0028_later)")
         );
-        db.execute_unprepared("DELETE FROM mycel_migrations WHERE version = 'm0027_later'")
+        db.execute_unprepared("DELETE FROM mycel_migrations WHERE version = 'm0028_later'")
             .await
             .unwrap();
         db.close().await.unwrap();
@@ -360,10 +402,10 @@ async fn dry_run_changes_nothing() {
         let report = migrate_down(&test.url, "m0025_fallbacks_access_rules", false)
             .await
             .unwrap();
-        assert_eq!(report.revert.len(), 1);
+        assert_eq!(report.revert.len(), 2);
         assert!(!report.applied && !report.in_use);
         assert!(
-            report.revert[0]
+            report.revert[1]
                 .gives_up
                 .contains("paused owners stay paused")
         );
@@ -384,7 +426,7 @@ async fn a_store_in_use_is_not_reverted() {
         assert!(matches!(err, StoreError::Unavailable(_)), "{err}");
         assert!(err.to_string().contains("the store is in use"), "{err}");
         // Nothing to revert, or refused anyway: answered without waiting for the lock.
-        let report = migrate_down(&test.url, "26", true).await.unwrap();
+        let report = migrate_down(&test.url, "27", true).await.unwrap();
         assert!(report.revert.is_empty() && !report.applied);
         let err = migrate_down(&test.url, "24", true).await.unwrap_err();
         assert!(matches!(err, StoreError::Invalid(_)), "{err}");
@@ -482,6 +524,7 @@ async fn a_hold_taken_again_checks_the_store() {
 fn targets_and_locations() {
     assert_eq!(target("25").unwrap(), "m0025_fallbacks_access_rules");
     assert_eq!(target("m0026").unwrap(), "m0026_owners_events");
+    assert_eq!(target("27").unwrap(), "m0027_edge_server_cert");
     assert_eq!(target("m0001_init").unwrap(), "m0001_init");
     assert_eq!(
         postgres_location("postgres://mycel:secret@db.internal:5432/mycel?password=x"),

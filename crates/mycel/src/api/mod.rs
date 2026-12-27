@@ -337,6 +337,7 @@ fn routes(api: Api) -> (Router, Vec<RouteInfo>) {
         GET "/v1/edge/sync", Edge => edges::edge_sync;
         GET "/v1/edge/me", Edge => edges::edge_me;
         POST "/v1/edge/renew", Edge => edges::edge_renew;
+        POST "/v1/edge/server-renew", Edge => edges::edge_server_renew;
         POST "/v1/edge/agent-enrollments", Edge => edges::edge_agent_enrollment;
         POST "/v1/edge/agent-renewals", Edge => edges::edge_agent_renewal;
         PUT "/v1/edge/sessions", Edge => sessions::edge_sessions, limit MAX_SESSION_REPORT;
