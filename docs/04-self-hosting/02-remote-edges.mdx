@@ -245,7 +245,8 @@ machine. The old machine's certificate stops working.
 
 <Callout type="note" title="CLI on an edge node">
   On an edge node, the CLI reaches the API only with
-  `mycel --api https://api.example.com:7443 --token …`.
+  `mycel --api https://api.example.com:7443 --token …`, plus `--api-ca <file>` when the API's
+  certificate comes from a private CA (see [Use it](/mycel/self-hosting/api#use-it)).
 </Callout>
 
 ## Upgrading

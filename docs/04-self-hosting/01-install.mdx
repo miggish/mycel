@@ -416,7 +416,8 @@ agent or a lost token.
 ### Connect the origin
 
 On the origin, [install hypha](/mycel/hypha#install), [enroll](/mycel/hypha#enroll) with the
-command `mycel tunnel create` printed, write [`hypha.toml`](/mycel/hypha#configuration) and
+command `mycel tunnel create` printed, create `/etc/hypha` (`sudo install -d -m 0755 /etc/hypha`),
+write [`hypha.toml`](/mycel/hypha#configuration) there and
 [run hypha as a service](/mycel/hypha#run-as-a-service). A minimal `hypha.toml`:
 
 ```toml title="/etc/hypha/hypha.toml"
@@ -484,8 +485,9 @@ the unit again after an upgrade and run `systemctl daemon-reload`.
 
 ## Try it on one machine
 
-Everything on loopback, with a Python server as the origin. The commands run in one directory,
-so `mycel` finds `mycel.toml` there without `--config`:
+Everything on loopback, with a Python server as the origin (Python 3, or any other server on
+`127.0.0.1:8000`). `mycel` and `hypha` must be in your `PATH`. The commands run in one
+directory, so `mycel` finds `mycel.toml` there without `--config`:
 
 ```bash
 cat > mycel.toml <<'EOF'
@@ -504,7 +506,8 @@ mycel                                            # run the edge and the API
 # second terminal
 mycel tunnel create site --hostname site.local   # prints `hypha enroll hypha1_…`
 mycel check                                      # config, store, tunnels
-python3 -m http.server 8000 --bind 127.0.0.1 &
+mkdir www && echo hello > www/index.html
+python3 -m http.server 8000 --bind 127.0.0.1 --directory www &
 hypha enroll hypha1_… --credentials-dir ./hypha-creds
 cat > hypha.toml <<'EOF'
 credentials_dir = "./hypha-creds"
