@@ -1,0 +1,162 @@
+# Example configuration for the Mycel edge: install it as /etc/mycel/mycel.toml
+# (see mycel.service) and restart mycel after a change. Only `pop` and
+# `state_dir` are required; every other line below shows the default or a
+# typical value and is commented out. `mycel` refuses to start on a section or
+# key it does not know. Check the file with `mycel --config <file> check`.
+#
+# Durations are seconds or a number with a unit (90s, 30m, 24h, 7d), sizes a
+# number of bytes or a number with a binary suffix (512K, 256M, 10G, 1T).
+
+# Name of this edge. Shown in logs, on error pages and in x-mycel-pop.
+pop = "pop-a"
+
+# Store, server certificate and API socket.
+state_dir = "/var/lib/mycel"
+
+# What this node runs: "all" (store, API, ACME issuer and edge in one
+# process), "api" (store, API and ACME issuer; remote edges sync from it) or
+# "edge" (no store; syncs from the API in [sync]).
+#role = "all"
+
+# Visitors over HTTP (also answers ACME HTTP-01 challenges) and HTTPS, and
+# agents over UDP (QUIC). Each is one address or a list. If the machine has a
+# shared anycast address, put the tunnel listener on its own unicast address:
+# a routing change must not move a long-lived agent connection.
+#http_listen = "[::]:80"
+#https_listen = "[::]:443"
+#tunnel_listen = "[::]:443"
+# tunnel_listen = ["192.0.2.10:443", "[2001:db8::10]:443"]
+
+# Seconds to wait for the origin's response head, then 504.
+#response_timeout = 100
+
+# Error pages show hints for whoever runs the site (commands, config keys).
+# Turn off on edges that serve other people's sites; a site can override it.
+#owner_hints = true
+
+# Who runs this Mycel: the name on the edge's own pages and in GET /v1/info
+# (1-64 characters), and a link for visitors and site owners to get help.
+#operator = "Mycel"
+#help_url = "https://example.com/support"
+
+# Default limits per owner; unlimited when left out.
+#[owners]
+#max_sites = 100
+#max_tunnels = 20
+
+# Where visitors' DNS points to reach the edges, for API clients
+# (GET /v1/info). Mycel itself does not use it.
+#[public]
+#ipv4 = ["192.0.2.1"]
+#ipv6 = ["2001:db8::1"]
+#target_zone = "edge.example.net"
+
+# SQLite in the state directory by default. A Postgres URL can instead come
+# from the environment (MYCEL_STORE_URL), which keeps the password out of
+# this file.
+#[store]
+#url = "postgres://mycel@db.example.com/mycel"
+
+# The API on the local socket is always on; `listen` adds TCP for remote
+# clients (tokens only). Plain HTTP is allowed on loopback only; anything else
+# needs tls_cert and tls_key. Its port must differ from http_listen and
+# https_listen on the same address.
+#[api]
+#listen = "[::1]:7070"
+#socket = "/var/lib/mycel/api.sock"
+#tls_cert = "/etc/mycel/api.crt"
+#tls_key = "/etc/mycel/api.key"
+
+# Certificates for visitors from an ACME CA. Without this section none are
+# requested. `directory` is a URL, "letsencrypt" or "letsencrypt-staging".
+#[acme]
+#directory = "letsencrypt"
+#contact = ["mailto:ops@example.com"]
+#renew_before_days = 30
+# One certificate for each zone and its wildcard (needs [acme.dns01]).
+#zone_certs = false
+# For a test CA such as Pebble: the CA that signs the directory's certificate.
+#directory_ca = "/etc/mycel/pebble-ca.pem"
+
+# Wildcard names over DNS-01: Mycel writes the challenge records into one zone
+# of its own over RFC 2136, signed with TSIG.
+#[acme.dns01]
+#server = "ns1.example.net:53"
+#zone = "acme.example.net"
+#tsig_key = "mycel"
+#tsig_algorithm = "hmac-sha256"
+# File with the key's secret in base64; not readable by group or others.
+#tsig_secret_file = "/etc/mycel/tsig.secret"
+#resolver = "192.0.2.53:53"
+#nameservers = ["ns1.example.net:53", "ns2.example.net:53"]
+#propagation_timeout = 120
+
+# The cache for visitors.
+#[cache]
+#enabled = true
+#dir = "/var/lib/mycel/cache"
+#max_disk = "10G"
+#max_ram = "256M"
+#max_object = "1G"
+#max_ram_object = "1M"
+#compress = true
+
+# Static files deployed to sites (Pages).
+#[pages]
+#dir = "/var/lib/mycel/pages"
+#edge_dir = "/var/lib/mycel/assets"
+#max_file_size = "25M"
+#max_files = 20000
+#keep_versions = 20
+#uncommitted_ttl = "24h"
+#max_stored_per_owner = "1G"
+
+# Which addresses http:// and https:// origins may connect to. Turn
+# allow_private off on edges that serve other people's sites; deny lists
+# networks that are never connected to.
+#[origins]
+#allow_private = true
+#deny = ["192.0.2.0/24", "2001:db8::/32"]
+
+# GeoIP database for country conditions (MaxMind DB with country.iso_code,
+# reloaded when it changes) and the size of the rate limiter.
+#[access]
+#geoip = "/var/lib/mycel/geoip/country.mmdb"
+#limiter_max_keys = 100000
+
+# HTTP/3 for visitors, next to HTTPS over TCP. Its UDP addresses default to
+# the https_listen ones and must not share a port with tunnel_listen on the
+# same address.
+#[http3]
+#enabled = false
+#listen = "[::]:443"
+#max_age = "24h"
+
+# WebSocket limits.
+#[websockets]
+#idle_timeout = "10m"
+#max_per_site = 1000
+
+# How agents find the edges: the address in the tunnel tokens this node's API
+# hands out, and the address this edge tells agents to use.
+#[tunnel]
+#public_endpoint = "tunnel.example.net:443"
+#advertise = "192.0.2.10:443"
+
+# Remote edges (role = "edge"): where the edge syncs from, with the client
+# certificate from `mycel edge enroll`.
+#[sync]
+#api = "https://api.example.net:7070"
+#api_ca = "/etc/mycel/api-ca.pem"
+
+# The WireGuard mesh between edges (managed by anasto) and the relay of
+# visitor requests to the edge that holds a tunnel's agent session. Without
+# these sections the edge reports no mesh and does not relay.
+#[mesh]
+#endpoint_v6 = "2001:db8::10"
+#endpoint_v4 = "192.0.2.10"
+#socket = "/run/anasto/anasto.sock"
+#
+#[relay]
+#interface = "mycel-mesh"
+#port = 9536
