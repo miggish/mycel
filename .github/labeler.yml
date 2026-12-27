@@ -1,4 +1,5 @@
-# Labels by changed paths (workflows/labeler.yml). Title prefixes are handled
+# Labels by changed paths (workflows/labeler.yml): set when every changed
+# file matches. Title prefixes are handled
 # in the workflow itself.
 documentation:
   - changed-files:

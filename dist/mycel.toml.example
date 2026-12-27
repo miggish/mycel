@@ -129,7 +129,7 @@ state_dir = "/var/lib/mycel"
 # same address.
 #[http3]
 #enabled = false
-#listen = "[::]:443"
+#listen = "[2001:db8::1]:443"
 #max_age = "24h"
 
 # WebSocket limits.
