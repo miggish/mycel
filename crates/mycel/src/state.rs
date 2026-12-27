@@ -34,6 +34,8 @@ const EDGE_CA: &str = "edge-ca";
 const SERVER: &str = "edge";
 const SERVER_NAME: &str = "server-name";
 const NODE: &str = "node";
+/// The new key of a client certificate renewal until `node.pem` is written.
+const NODE_KEY_NEXT: &str = "node.key.next";
 /// A remote edge's last config from the API.
 pub const EDGE_CONFIG: &str = "edge-config.json";
 /// The local API socket.
@@ -118,10 +120,41 @@ impl State {
         write_file(&self.path(&format!("{SERVER}.pem")), server.0, false)
     }
 
-    /// Replaces the client certificate for the API (renewal).
+    /// Replaces the client certificate for the API and its key (renewal).
+    /// The key goes to `node.key.next` first, then the certificate to
+    /// `node.pem`, then the key over `node.key`: [`State::node_identity`]
+    /// pairs `node.pem` with the key that belongs to it at every step, and
+    /// [`State::settle_node_key`] tidies up after a crash in between.
     pub fn write_node(&self, cert_pem: &str, key_pem: &str) -> Result<(), StateError> {
-        write_file(&self.path(&format!("{NODE}.key")), key_pem, true)?;
-        write_file(&self.path(&format!("{NODE}.pem")), cert_pem, false)
+        let next = self.path(NODE_KEY_NEXT);
+        write_file(&next, key_pem, true)?;
+        write_file(&self.path(&format!("{NODE}.pem")), cert_pem, false)?;
+        let key = self.path(&format!("{NODE}.key"));
+        fs::rename(&next, &key).map_err(|source| StateError::Io { path: key, source })
+    }
+
+    /// Finishes or drops a renewal [`State::write_node`] did not complete
+    /// (a crash): `node.key.next` goes over `node.key` when it belongs to
+    /// `node.pem`, else it is removed (the certificate was not replaced).
+    /// Only for the daemon at start, before anything renews.
+    pub fn settle_node_key(&self) -> Result<(), StateError> {
+        let next = self.path(NODE_KEY_NEXT);
+        let Some(text) = read_optional(&next)? else {
+            return Ok(());
+        };
+        let pem = self.path(&format!("{NODE}.pem"));
+        let chain = pki::certs_from_pem(&read_file(&pem)?)?;
+        let belongs = pki::key_from_pem(&text).is_ok_and(|key| {
+            chain
+                .first()
+                .is_some_and(|c| pki::key_matches_cert(&key, c))
+        });
+        let result = if belongs {
+            fs::rename(&next, self.path(&format!("{NODE}.key")))
+        } else {
+            fs::remove_file(&next)
+        };
+        result.map_err(|source| StateError::Io { path: next, source })
     }
 
     /// Whether this node enrolled as a remote edge.
@@ -129,12 +162,38 @@ impl State {
         self.path(&format!("{NODE}.pem")).exists()
     }
 
-    /// The client certificate chain and key for the API.
+    /// The client certificate chain and key for the API: `node.key.next`
+    /// when it belongs to `node.pem` (a renewal in progress, or one cut off
+    /// before its last step), else `node.key`. Changes no file, so it is
+    /// safe next to a running renewal; a read that raced the renewal's
+    /// steps is read again.
     pub fn node_identity(
         &self,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), StateError> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let (chain, key) = self.read_node_identity()?;
+            let matches = chain
+                .first()
+                .is_some_and(|c| pki::key_matches_cert(&key, c));
+            if matches || tries == 3 {
+                return Ok((chain, key));
+            }
+        }
+    }
+
+    fn read_node_identity(
+        &self,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), StateError> {
         let chain = pki::certs_from_pem(&read_file(&self.path(&format!("{NODE}.pem")))?)?;
-        let key = pki::key_from_pem(&read_file(&self.path(&format!("{NODE}.key")))?)?;
+        let next = read_optional(&self.path(NODE_KEY_NEXT))?
+            .and_then(|text| pki::key_from_pem(&text).ok())
+            .filter(|key| chain.first().is_some_and(|c| pki::key_matches_cert(key, c)));
+        let key = match next {
+            Some(key) => key,
+            None => pki::key_from_pem(&read_file(&self.path(&format!("{NODE}.key")))?)?,
+        };
         Ok((chain, key))
     }
 
@@ -219,6 +278,18 @@ fn read_file(path: &Path) -> Result<String, StateError> {
     })
 }
 
+/// The contents of `path`, `None` when there is no such file.
+fn read_optional(path: &Path) -> Result<Option<String>, StateError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StateError::Io {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
 /// Writes atomically ([`mycel_tunnel::write_atomic`]). `private` files are
 /// readable by the owner only.
 fn write_file(path: &Path, contents: &str, private: bool) -> Result<(), StateError> {
@@ -254,6 +325,63 @@ mod tests {
             read_file(&state.edge_ca_path()).unwrap(),
             edge_ca.cert_pem()
         );
+        fs::remove_dir_all(state.dir()).unwrap();
+    }
+
+    /// A client certificate for edge `id` on a new key: (cert PEM, key PEM).
+    fn node_cert(ca: &Ca, id: Uuid) -> (String, String) {
+        let (key, csr) = pki::new_key("mycel edge").unwrap();
+        (ca.issue_edge_client(&csr, id).unwrap(), key)
+    }
+
+    fn identity_matches(state: &State, cert_pem: &str) -> bool {
+        let (chain, key) = state.node_identity().unwrap();
+        chain == pki::certs_from_pem(cert_pem).unwrap() && pki::key_matches_cert(&key, &chain[0])
+    }
+
+    /// Between and after the steps of a renewal, also one cut off by a
+    /// crash, the identity is a certificate with its own key, and reading it
+    /// changes no file; settling at start finishes or drops the swap.
+    #[test]
+    fn node_renewal_keeps_a_matching_pair_at_every_step() {
+        let state = temp_state();
+        state.create_dir().unwrap();
+        let ca = Ca::generate("mycel edge CA").unwrap();
+        let id = Uuid::new_v4();
+        let (old_cert, old_key) = node_cert(&ca, id);
+        state.write_node(&old_cert, &old_key).unwrap();
+        assert!(identity_matches(&state, &old_cert));
+        let next = state.path(NODE_KEY_NEXT);
+        assert!(!next.exists());
+        state.settle_node_key().unwrap();
+
+        // After the new key: the old pair; reading keeps the new key.
+        let (new_cert, new_key) = node_cert(&ca, id);
+        write_file(&next, &new_key, true).unwrap();
+        assert!(identity_matches(&state, &old_cert));
+        assert!(next.exists(), "a read changes nothing");
+        // A crash here: settling drops the key.
+        state.settle_node_key().unwrap();
+        assert!(!next.exists());
+        assert!(identity_matches(&state, &old_cert));
+
+        // After the certificate: the new pair, from node.key.next.
+        write_file(&next, &new_key, true).unwrap();
+        write_file(&state.path("node.pem"), &new_cert, false).unwrap();
+        assert!(identity_matches(&state, &new_cert));
+        assert!(next.exists(), "a read changes nothing");
+        assert_eq!(read_file(&state.path("node.key")).unwrap(), old_key);
+        // A crash here: settling finishes the swap.
+        state.settle_node_key().unwrap();
+        assert!(!next.exists());
+        assert_eq!(read_file(&state.path("node.key")).unwrap(), new_key);
+        assert!(identity_matches(&state, &new_cert));
+
+        // A whole renewal.
+        let (cert, key) = node_cert(&ca, id);
+        state.write_node(&cert, &key).unwrap();
+        assert!(identity_matches(&state, &cert));
+        assert!(!next.exists());
         fs::remove_dir_all(state.dir()).unwrap();
     }
 }

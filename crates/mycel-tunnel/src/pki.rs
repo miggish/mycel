@@ -244,6 +244,12 @@ pub fn csr_matches_cert(csr_der: &[u8], cert: &CertificateDer<'_>) -> Result<boo
     Ok(public_key(cert).is_some_and(|key| key == csr.public_key.der_bytes()))
 }
 
+/// Whether `key` is the private key of `cert`.
+pub fn key_matches_cert(key: &PrivateKeyDer<'_>, cert: &CertificateDer<'_>) -> bool {
+    KeyPair::try_from(key)
+        .is_ok_and(|key| public_key(cert).is_some_and(|cert_key| cert_key == key.der_bytes()))
+}
+
 /// Whether two certificates are on the same key.
 pub fn same_key(a: &CertificateDer<'_>, b: &CertificateDer<'_>) -> bool {
     matches!((public_key(a), public_key(b)), (Some(a), Some(b)) if a == b)
@@ -385,7 +391,9 @@ mod tests {
         assert!(same_key(&cert, &renewed));
         assert!(not_after(&renewed) > not_after(&cert));
 
-        let (_, other) = new_agent_key().unwrap();
+        assert!(key_matches_cert(&key, &renewed));
+        let (other_key, other) = new_agent_key().unwrap();
+        assert!(!key_matches_cert(&key_from_pem(&other_key).unwrap(), &cert));
         assert!(!csr_matches_cert(&other, &cert).unwrap());
         let foreign = ca.issue_tunnel_client(&other, id).unwrap();
         assert!(!same_key(&cert, &foreign));

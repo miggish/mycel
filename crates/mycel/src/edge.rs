@@ -402,6 +402,9 @@ impl Edge {
             .sync
             .as_ref()
             .ok_or_else(|| RemoteError::Other("role = \"edge\" needs a [sync] section".into()))?;
+        if let Err(err) = state.settle_node_key() {
+            warn!("cannot tidy up an interrupted client certificate renewal: {err}");
+        }
         let api = Arc::new(RemoteApi::new(sync, state.clone())?);
         let snapshot = match saved_config(&state) {
             Some(saved) if saved.full => {
