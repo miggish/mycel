@@ -2316,4 +2316,28 @@ mod tests {
         assert!(config.geoip_warning(Some(true)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    const EXAMPLE: &str = include_str!("../../../dist/mycel.toml.example");
+
+    #[test]
+    fn example_config_parses() {
+        let config: Config = toml::from_str(EXAMPLE).unwrap();
+        config.check().unwrap();
+    }
+
+    /// Every commented-out setting (`#key = …`, `#[section]`) is a real key.
+    #[test]
+    fn example_config_keys_are_known() {
+        let all: String = EXAMPLE
+            .lines()
+            .map(|line| match line.strip_prefix('#') {
+                Some(rest) if rest.starts_with(|c: char| c.is_ascii_lowercase() || c == '[') => {
+                    rest
+                }
+                _ => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        toml::from_str::<Config>(&all).unwrap();
+    }
 }

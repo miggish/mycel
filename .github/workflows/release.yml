@@ -1,7 +1,9 @@
 # Push a tag vX.Y.Z (matching the workspace version in Cargo.toml) to publish
 # a release with static binaries of the edge, the agent and the mesh daemon,
-# the systemd units of the edge and the mesh daemon, the license texts, and
-# their SHA-256 sums.
+# the systemd units of the edge and the mesh daemon, an example mycel.toml, the
+# license texts, the third-party notices of the dependencies, and their
+# SHA-256 sums. The release notes are generated from the pull requests
+# (.github/release.yml).
 name: release
 
 on:
@@ -70,9 +72,15 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - name: Toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Third-party notices
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate about.hbs --locked -o out/THIRD-PARTY-NOTICES.txt
       - name: Assets
         run: |
-          cp dist/mycel.service dist/anasto.service out/
+          cp dist/mycel.service dist/anasto.service dist/mycel.toml.example out/
           # mycel and anasto are AGPL-3.0-only, hypha MIT OR Apache-2.0.
           cp LICENSE out/LICENSE-AGPL-3.0
           cp crates/hypha/LICENSE-MIT crates/hypha/LICENSE-APACHE out/

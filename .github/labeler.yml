@@ -1,0 +1,12 @@
+# Labels by changed paths (workflows/labeler.yml): set when every changed
+# file matches. Title prefixes are handled
+# in the workflow itself.
+documentation:
+  - changed-files:
+      - all-globs-to-all-files:
+          - "{docs/**,**/*.md,LICENSE*,crates/*/LICENSE*}"
+
+dependencies:
+  - changed-files:
+      - all-globs-to-all-files:
+          - "{Cargo.lock,Cargo.toml,crates/*/Cargo.toml}"
